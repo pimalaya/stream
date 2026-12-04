@@ -41,6 +41,10 @@
 //! environment-resolved), defaulting to the ambient proxy variables,
 //! and [`retry`] (same again) is what a stream does when a socket
 //! reports it is not ready yet, which is not the same as broken.
+//! [`net`] (`net` feature) answers the io-free network requests of a
+//! protocol crate that opens no socket itself: the application binds
+//! each request to a [`net::NetHost`] method, and the provider it picks
+//! here is the only TLS feature in its dependency tree.
 //!
 //! SASL is not here. The credential vocabulary and the mechanisms that
 //! compute payloads from it live in io-sasl, which is no_std and knows
@@ -65,6 +69,8 @@
 //! Logging follows the library rules: debug marks the lifecycle points
 //! (connect, upgrade), trace carries the data.
 
+#[cfg(feature = "net")]
+pub mod net;
 #[cfg(feature = "std")]
 pub mod proxy;
 #[cfg(feature = "std")]

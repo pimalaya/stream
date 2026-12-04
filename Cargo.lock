@@ -475,6 +475,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free#a521e452a0894b9e7e65bc1fa40b9cc18078b1c7"
+
+[[package]]
 name = "io-proxy"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -794,6 +799,7 @@ version = "0.4.1"
 dependencies = [
  "anyhow",
  "env_logger",
+ "io-free",
  "io-proxy",
  "log",
  "native-tls",

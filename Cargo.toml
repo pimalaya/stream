@@ -20,6 +20,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["rustls-ring"]
 std = ["dep:uds_windows", "dep:io-proxy"]
 native-tls = ["std", "dep:native-tls"]
+net = ["std", "dep:io-free", "native-tls?/alpn"]
 rustls-aws = ["std", "dep:rustls", "dep:rustls-platform-verifier", "rustls/aws-lc-rs"]
 rustls-ring = ["std", "dep:rustls", "dep:rustls-platform-verifier", "rustls/ring"]
 vendored = ["native-tls?/vendored"]
@@ -45,6 +46,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 
 [dependencies]
 anyhow = { version = "1", default-features = false, features = ["std"] }
+io-free = { version = "0.1", default-features = false, optional = true }
 io-proxy = { version = "0.3", optional = true, default-features = false, features = ["socks5", "http", "std"] }
 log = { version = "0.4", default-features = false }
 native-tls = { version = "0.2", default-features = false, optional = true }
@@ -55,3 +57,6 @@ url = { version = "2.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = { version = "1", optional = true }
+
+[patch.crates-io]
+io-free.git = "https://github.com/pimalaya/io-free"

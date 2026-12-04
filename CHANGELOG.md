@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the `net` feature and `net::NetHost`, the blocking answers to the io-free network requests (connect, TLS upgrade, read, write, close), so a protocol crate on io-free declares no TLS feature and the application picks the provider here.
+
 ## [0.4.1] - 2026-11-21
 
 ### Changed

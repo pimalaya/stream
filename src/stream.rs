@@ -193,124 +193,14 @@ impl Stream {
     fn _upgrade_tls(host: &str, tcp: TcpStream, tls: &Tls) -> Result<StreamKind> {
         use crate::tls::TlsProvider;
 
-        let provider = match &tls.provider {
-            #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
-            Some(TlsProvider::Rustls) => TlsProvider::Rustls,
-            #[cfg(not(feature = "rustls-aws"))]
-            #[cfg(not(feature = "rustls-ring"))]
-            Some(TlsProvider::Rustls) => {
-                bail!("missing cargo feature: `rustls-aws` or `rustls-ring`")
-            }
-            #[cfg(feature = "native-tls")]
-            Some(TlsProvider::NativeTls) => TlsProvider::NativeTls,
-            #[cfg(not(feature = "native-tls"))]
-            Some(TlsProvider::NativeTls) => bail!("missing cargo feature: `native-tls`"),
-            #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
-            None => TlsProvider::Rustls,
-            #[cfg(not(feature = "rustls-aws"))]
-            #[cfg(not(feature = "rustls-ring"))]
-            #[cfg(feature = "native-tls")]
-            None => TlsProvider::NativeTls,
-        };
-
-        match provider {
+        match tls_provider(tls)? {
             #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
             TlsProvider::Rustls => {
-                use std::{fs, sync::Arc};
+                use std::sync::Arc;
 
-                use rustls::{
-                    ClientConfig, ClientConnection, StreamOwned,
-                    crypto::{self, CryptoProvider},
-                    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-                };
-                use rustls_platform_verifier::{BuilderVerifierExt, Verifier};
+                use rustls::{ClientConnection, StreamOwned};
 
-                use crate::tls::RustlsCrypto;
-
-                let crypto_provider = match &tls.rustls.crypto {
-                    #[cfg(feature = "rustls-aws")]
-                    Some(RustlsCrypto::Aws) => crypto::aws_lc_rs::default_provider(),
-                    #[cfg(not(feature = "rustls-aws"))]
-                    Some(RustlsCrypto::Aws) => bail!("missing cargo feature: `rustls-aws`"),
-                    #[cfg(feature = "rustls-ring")]
-                    Some(RustlsCrypto::Ring) => crypto::ring::default_provider(),
-                    #[cfg(not(feature = "rustls-ring"))]
-                    Some(RustlsCrypto::Ring) => bail!("missing cargo feature: `rustls-ring`"),
-                    #[cfg(feature = "rustls-ring")]
-                    None => crypto::ring::default_provider(),
-                    #[cfg(not(feature = "rustls-ring"))]
-                    #[cfg(feature = "rustls-aws")]
-                    None => crypto::aws_lc_rs::default_provider(),
-                    #[cfg(not(feature = "rustls-ring"))]
-                    #[cfg(not(feature = "rustls-aws"))]
-                    None => bail!("missing cargo feature: `rustls-aws` or `rustls-ring`"),
-                };
-
-                let crypto_provider = match crypto_provider.install_default() {
-                    Ok(()) => CryptoProvider::get_default().unwrap().clone(),
-                    Err(crypto_provider) => crypto_provider,
-                };
-
-                let builder = if let Some(server) = &tls.server {
-                    trace!("using TLS server cert at {}", server.cert.display());
-                    let pem = fs::read(&server.cert)?;
-
-                    let Some(cert) = CertificateDer::pem_slice_iter(&pem).next() else {
-                        bail!("empty TLS server cert at {}", server.cert.display())
-                    };
-                    let cert = cert?;
-
-                    // NOTE: pin the leaf; a self-signed CA-marked leaf
-                    // (Proton Bridge) fails a normal chain build with
-                    // CaUsedAsEndEntity.
-                    let fallback = Verifier::new_with_extra_roots(
-                        vec![cert.clone()],
-                        crypto_provider.clone(),
-                    )?;
-
-                    let verifier = pinned::PinnedServerCertVerifier::new(
-                        cert,
-                        Arc::new(fallback),
-                        crypto_provider,
-                    );
-
-                    ClientConfig::builder()
-                        .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(verifier))
-                } else {
-                    trace!("using platform TLS certs");
-                    ClientConfig::builder().with_platform_verifier()?
-                };
-
-                let mut config = if let Some(client) = &tls.client {
-                    trace!(
-                        "using TLS client cert at {} with key at {}",
-                        client.cert.display(),
-                        client.key.display()
-                    );
-
-                    let pem = fs::read(&client.cert)?;
-                    let chain =
-                        CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>()?;
-                    if chain.is_empty() {
-                        bail!("empty TLS client cert at {}", client.cert.display())
-                    }
-
-                    let pem = fs::read(&client.key)?;
-                    let key = PrivateKeyDer::from_pem_slice(&pem)?;
-
-                    builder.with_client_auth_cert(chain, key)?
-                } else {
-                    builder.with_no_client_auth()
-                };
-
-                config.alpn_protocols = tls
-                    .rustls
-                    .alpn
-                    .iter()
-                    .map(|p| p.as_bytes().to_vec())
-                    .collect();
-
+                let config = rustls_config(tls)?;
                 let server_name = host.to_string().try_into()?;
                 let conn = ClientConnection::new(Arc::new(config), server_name)?;
 
@@ -320,34 +210,7 @@ impl Stream {
 
             #[cfg(feature = "native-tls")]
             TlsProvider::NativeTls => {
-                use std::fs;
-
-                use native_tls::{Certificate, Identity, TlsConnector};
-
-                let mut builder = TlsConnector::builder();
-
-                if let Some(server) = &tls.server {
-                    trace!("using TLS server cert at {}", server.cert.display());
-                    let pem = fs::read(&server.cert)?;
-                    let cert = Certificate::from_pem(&pem)?;
-                    builder.add_root_certificate(cert);
-                } else {
-                    trace!("using platform TLS certs");
-                }
-
-                if let Some(client) = &tls.client {
-                    trace!(
-                        "using TLS client cert at {} with key at {}",
-                        client.cert.display(),
-                        client.key.display()
-                    );
-                    let cert = fs::read(&client.cert)?;
-                    let key = fs::read(&client.key)?;
-                    builder.identity(Identity::from_pkcs8(&cert, &key)?);
-                }
-
-                let connector = builder.build()?;
-                let session = connector.connect(host, tcp)?;
+                let session = native_tls_builder(tls)?.build()?.connect(host, tcp)?;
 
                 debug!("tls stream connected");
                 Ok(StreamKind::NativeTls(session))
@@ -417,6 +280,167 @@ impl Write for Stream {
     fn flush(&mut self) -> io::Result<()> {
         self.retry(|stream| stream.kind.flush_once())
     }
+}
+
+/// Picks the TLS provider `tls` names, else the one compiled in, Rustls
+/// first.
+#[cfg(any(
+    feature = "rustls-aws",
+    feature = "rustls-ring",
+    feature = "native-tls"
+))]
+pub(crate) fn tls_provider(tls: &Tls) -> Result<crate::tls::TlsProvider> {
+    use crate::tls::TlsProvider;
+
+    let provider = match &tls.provider {
+        #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+        Some(TlsProvider::Rustls) => TlsProvider::Rustls,
+        #[cfg(not(feature = "rustls-aws"))]
+        #[cfg(not(feature = "rustls-ring"))]
+        Some(TlsProvider::Rustls) => {
+            bail!("missing cargo feature: `rustls-aws` or `rustls-ring`")
+        }
+        #[cfg(feature = "native-tls")]
+        Some(TlsProvider::NativeTls) => TlsProvider::NativeTls,
+        #[cfg(not(feature = "native-tls"))]
+        Some(TlsProvider::NativeTls) => bail!("missing cargo feature: `native-tls`"),
+        #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+        None => TlsProvider::Rustls,
+        #[cfg(not(feature = "rustls-aws"))]
+        #[cfg(not(feature = "rustls-ring"))]
+        #[cfg(feature = "native-tls")]
+        None => TlsProvider::NativeTls,
+    };
+
+    Ok(provider)
+}
+
+/// Builds the rustls client configuration of `tls`: crypto provider,
+/// pinned or platform trust, client certificate and ALPN.
+#[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+pub(crate) fn rustls_config(tls: &Tls) -> Result<rustls::ClientConfig> {
+    use std::{fs, sync::Arc};
+
+    use rustls::{
+        ClientConfig,
+        crypto::{self, CryptoProvider},
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    use rustls_platform_verifier::{BuilderVerifierExt, Verifier};
+
+    use crate::tls::RustlsCrypto;
+
+    let crypto_provider = match &tls.rustls.crypto {
+        #[cfg(feature = "rustls-aws")]
+        Some(RustlsCrypto::Aws) => crypto::aws_lc_rs::default_provider(),
+        #[cfg(not(feature = "rustls-aws"))]
+        Some(RustlsCrypto::Aws) => bail!("missing cargo feature: `rustls-aws`"),
+        #[cfg(feature = "rustls-ring")]
+        Some(RustlsCrypto::Ring) => crypto::ring::default_provider(),
+        #[cfg(not(feature = "rustls-ring"))]
+        Some(RustlsCrypto::Ring) => bail!("missing cargo feature: `rustls-ring`"),
+        #[cfg(feature = "rustls-ring")]
+        None => crypto::ring::default_provider(),
+        #[cfg(not(feature = "rustls-ring"))]
+        #[cfg(feature = "rustls-aws")]
+        None => crypto::aws_lc_rs::default_provider(),
+        #[cfg(not(feature = "rustls-ring"))]
+        #[cfg(not(feature = "rustls-aws"))]
+        None => bail!("missing cargo feature: `rustls-aws` or `rustls-ring`"),
+    };
+
+    let crypto_provider = match crypto_provider.install_default() {
+        Ok(()) => CryptoProvider::get_default().unwrap().clone(),
+        Err(crypto_provider) => crypto_provider,
+    };
+
+    let builder = if let Some(server) = &tls.server {
+        trace!("using TLS server cert at {}", server.cert.display());
+        let pem = fs::read(&server.cert)?;
+
+        let Some(cert) = CertificateDer::pem_slice_iter(&pem).next() else {
+            bail!("empty TLS server cert at {}", server.cert.display())
+        };
+        let cert = cert?;
+
+        // NOTE: pin the leaf; a self-signed CA-marked leaf
+        // (Proton Bridge) fails a normal chain build with
+        // CaUsedAsEndEntity.
+        let fallback = Verifier::new_with_extra_roots(vec![cert.clone()], crypto_provider.clone())?;
+
+        let verifier =
+            pinned::PinnedServerCertVerifier::new(cert, Arc::new(fallback), crypto_provider);
+
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+    } else {
+        trace!("using platform TLS certs");
+        ClientConfig::builder().with_platform_verifier()?
+    };
+
+    let mut config = if let Some(client) = &tls.client {
+        trace!(
+            "using TLS client cert at {} with key at {}",
+            client.cert.display(),
+            client.key.display()
+        );
+
+        let pem = fs::read(&client.cert)?;
+        let chain = CertificateDer::pem_slice_iter(&pem).collect::<Result<Vec<_>, _>>()?;
+        if chain.is_empty() {
+            bail!("empty TLS client cert at {}", client.cert.display())
+        }
+
+        let pem = fs::read(&client.key)?;
+        let key = PrivateKeyDer::from_pem_slice(&pem)?;
+
+        builder.with_client_auth_cert(chain, key)?
+    } else {
+        builder.with_no_client_auth()
+    };
+
+    config.alpn_protocols = tls
+        .rustls
+        .alpn
+        .iter()
+        .map(|p| p.as_bytes().to_vec())
+        .collect();
+
+    Ok(config)
+}
+
+/// Starts the Native TLS connector of `tls`: pinned or platform trust and
+/// client certificate.
+#[cfg(feature = "native-tls")]
+pub(crate) fn native_tls_builder(tls: &Tls) -> Result<native_tls::TlsConnectorBuilder> {
+    use std::fs;
+
+    use native_tls::{Certificate, Identity, TlsConnector};
+
+    let mut builder = TlsConnector::builder();
+
+    if let Some(server) = &tls.server {
+        trace!("using TLS server cert at {}", server.cert.display());
+        let pem = fs::read(&server.cert)?;
+        let cert = Certificate::from_pem(&pem)?;
+        builder.add_root_certificate(cert);
+    } else {
+        trace!("using platform TLS certs");
+    }
+
+    if let Some(client) = &tls.client {
+        trace!(
+            "using TLS client cert at {} with key at {}",
+            client.cert.display(),
+            client.key.display()
+        );
+        let cert = fs::read(&client.cert)?;
+        let key = fs::read(&client.key)?;
+        builder.identity(Identity::from_pkcs8(&cert, &key)?);
+    }
+
+    Ok(builder)
 }
 
 /// Options for [`Stream::connect_unix`].
