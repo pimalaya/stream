@@ -15,13 +15,13 @@ use io_free::{
     buffer::ReadBuffers,
     io::Io,
     net::{Handle, NetEndpoint, NetError},
-    pump::Pump,
+    pump::{Pump, PumpState},
     vocab,
 };
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 
 vocab! {
-    App, AppYield, AppReply {
+    App, AppYield, AppOutput {
         Net(group io_free::net_group),
     }
 }
@@ -78,13 +78,19 @@ fn every_request_of_the_group_is_answered() {
     let coroutine = pin!(echo(Io::new(), port));
     let mut pump = Pump::<App, _, _>::new(coroutine, &mut buffers);
 
-    while let Some((ask, answer)) = pump.resume() {
-        match ask {
-            AppYield::Net(ask) => host.answer(ask, answer),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request: ask,
+                answer,
+            } => match ask {
+                AppYield::Net(ask) => host.answer(ask, answer),
+            },
+            PumpState::Complete(output) => break output,
         }
-    }
+    };
 
-    let (handle, line) = pump.output().unwrap();
+    let (handle, line) = output.unwrap();
     assert_eq!(line, b"hello\n");
     assert!(host.close(handle).is_err());
 }

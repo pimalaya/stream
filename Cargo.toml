@@ -60,4 +60,4 @@ url = { version = "2.2", default-features = false }
 uds_windows = { version = "1", optional = true }
 
 [patch.crates-io]
-io-free.git = "https://github.com/pimalaya/io-free"
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
