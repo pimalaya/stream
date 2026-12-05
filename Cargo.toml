@@ -19,11 +19,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["rustls-ring"]
 std = ["dep:uds_windows", "dep:io-proxy"]
+fs = ["dep:io-free"]
 native-tls = ["std", "dep:native-tls"]
 net = ["std", "dep:io-free", "native-tls?/alpn"]
 process = ["std", "dep:io-free"]
 rustls-aws = ["std", "dep:rustls", "dep:rustls-platform-verifier", "rustls/aws-lc-rs"]
 rustls-ring = ["std", "dep:rustls", "dep:rustls-platform-verifier", "rustls/ring"]
+time = ["dep:io-free"]
 vendored = ["native-tls?/vendored"]
 
 [[example]]
@@ -44,6 +46,7 @@ required-features = ["std"]
 [dev-dependencies]
 env_logger = "0.11"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+tempfile = "3"
 
 [dependencies]
 anyhow = { version = "1", default-features = false, features = ["std"] }

@@ -45,6 +45,10 @@
 //! protocol crate that opens no socket itself: the application binds
 //! each request to a [`net::NetHost`] method, and the provider it picks
 //! here is the only TLS feature in its dependency tree.
+//! [`process`] (`process` feature) runs the programs io-free coroutines
+//! ask for, [`fs`] (`fs` feature) answers io-free's filesystem requests
+//! with std::fs, and [`time`] (`time` feature) its clock and sleeps,
+//! interruptible from another thread.
 //!
 //! SASL is not here. The credential vocabulary and the mechanisms that
 //! compute payloads from it live in io-sasl, which is no_std and knows
@@ -69,6 +73,8 @@
 //! Logging follows the library rules: debug marks the lifecycle points
 //! (connect, upgrade), trace carries the data.
 
+#[cfg(feature = "fs")]
+pub mod fs;
 #[cfg(feature = "net")]
 pub mod net;
 #[cfg(feature = "process")]
@@ -79,4 +85,6 @@ pub mod proxy;
 pub mod retry;
 #[cfg(feature = "std")]
 pub mod stream;
+#[cfg(feature = "time")]
+pub mod time;
 pub mod tls;

@@ -477,7 +477,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#f814e730aacb8fab4d93e493f45e4feb49d1dd08"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#95f3c6f74f55ae4c55f1dc6a55311ad5989dc4be"
 
 [[package]]
 name = "io-proxy"
@@ -807,6 +807,7 @@ dependencies = [
  "rustls",
  "rustls-platform-verifier",
  "secrecy",
+ "tempfile",
  "uds_windows",
  "url",
 ]

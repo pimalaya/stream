@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added the `net` feature and `net::NetHost`, the blocking answers to the io-free network requests (connect, TLS upgrade, read, write, close), so a protocol crate on io-free declares no TLS feature and the application picks the provider here.
 - Added network settings per profile to `NetHost`: `connect` takes the `NetProfile` io-free's `NetConnect` names, `set_profile` gives a profile its TLS and proxy (`new` sets profile 0), and a STARTTLS upgrade uses the TLS of the profile its stream opened with, so the backends of one application each connect with the settings of their own configuration.
+- Added the `fs` feature and `fs::FsHost`, the blocking answers to io-free's filesystem requests over std::fs, one method per request and `answer` for the whole group, so io-maildir, io-vdir and io-mbox share one driver.
+
+  `FsHost::hold` keeps a file open and routes every request on its path through that descriptor until `FsHost::release`, so a classic POSIX fcntl lock taken on it is not released by a request opening and closing the file.
+
+- Added the `time` feature and `time::TimeHost`, the answers to io-free's `TimeNow` (a monotonic clock from the host's creation) and `TimeSleep`, interruptible from another thread through a shared flag (`TimeHost::interruptible`), with `answer_now` and `answer_sleep`.
 
 ## [0.4.1] - 2026-11-21
 
