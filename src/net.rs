@@ -41,8 +41,8 @@ use std::{
 use io_free::{
     buffer::HostBuffers,
     net::{
-        Handle, NetClose, NetConnect, NetEndpoint, NetError, NetIo, NetProfile, NetRead,
-        NetTlsUpgrade, NetWrite, NetYield,
+        Handle, NetClose, NetConnect, NetConnectTo, NetEndpoint, NetError, NetIo, NetProfile,
+        NetRead, NetTlsUpgrade, NetWrite, NetYield,
     },
     pump::Answer,
     vocab::Yields,
@@ -291,10 +291,12 @@ impl NetHost {
         mut answer: Answer<'_, V, B>,
     ) {
         match ask {
-            NetYield::Connect((endpoint, profile)) => match self.connect(endpoint, profile) {
-                Ok(handle) => answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle))),
-                Err(err) => answer.fail::<NetConnect>(err),
-            },
+            NetYield::Connect(NetConnectTo { endpoint, profile }) => {
+                match self.connect(endpoint, profile) {
+                    Ok(handle) => answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle))),
+                    Err(err) => answer.fail::<NetConnect>(err),
+                }
+            }
             NetYield::TlsUpgrade((handle, host, alpn)) => {
                 match self.tls_upgrade(handle, &host, alpn) {
                     Ok(()) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
