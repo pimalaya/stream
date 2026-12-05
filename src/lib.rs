@@ -71,6 +71,8 @@
 
 #[cfg(feature = "net")]
 pub mod net;
+#[cfg(feature = "process")]
+pub mod process;
 #[cfg(feature = "std")]
 pub mod proxy;
 #[cfg(feature = "std")]

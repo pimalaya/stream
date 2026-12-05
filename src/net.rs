@@ -33,7 +33,15 @@ use std::{
     time::Duration,
 };
 
-use io_free::net::{Handle, NetEndpoint, NetError};
+use io_free::{
+    buffer::HostBuffers,
+    net::{
+        Handle, NetClose, NetConnect, NetEndpoint, NetError, NetIo, NetRead, NetTlsUpgrade,
+        NetWrite, NetYield,
+    },
+    pump::Answer,
+    vocab::Yields,
+};
 use log::{debug, trace};
 #[cfg(windows)]
 use uds_windows::UnixStream;
@@ -253,6 +261,51 @@ impl NetHost {
         let i = self.index(handle)?;
         self.streams.swap_remove(i);
         Ok(())
+    }
+
+    /// Answers one request of io-free's network group with the method
+    /// matching it, forgetting a stream's read buffer when it closes.
+    ///
+    /// For a vocabulary embedding the group as `Net(group
+    /// io_free::net_group)`, its arm is `Yield::Net(ask) =>
+    /// host.answer(ask, answer)`.
+    pub fn answer<V: NetIo, B: HostBuffers>(
+        &mut self,
+        ask: NetYield,
+        mut answer: Answer<'_, V, B>,
+    ) {
+        match ask {
+            NetYield::Connect(endpoint) => match self.connect(endpoint) {
+                Ok(handle) => answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle))),
+                Err(err) => answer.fail::<NetConnect>(err),
+            },
+            NetYield::TlsUpgrade((handle, host, alpn)) => {
+                match self.tls_upgrade(handle, &host, alpn) {
+                    Ok(()) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
+                    Err(err) => answer.fail::<NetTlsUpgrade>(err),
+                }
+            }
+            NetYield::Read((handle, timeout)) => {
+                let read = match answer.spare(handle) {
+                    Ok(spare) => self.read(handle, spare, timeout),
+                    Err(err) => Err(err.into()),
+                };
+
+                match read {
+                    Ok(n) => answer.filled(handle, n),
+                    Err(err) => answer.fail::<NetRead>(err),
+                }
+            }
+            NetYield::Write((handle, bytes)) => {
+                let written = self.write(handle, &bytes);
+                answer.reply(<V as Yields<NetWrite>>::reply(written));
+            }
+            NetYield::Close(handle) => {
+                let closed = self.close(handle);
+                answer.buffers().remove(handle);
+                answer.reply(<V as Yields<NetClose>>::reply(closed));
+            }
+        }
     }
 
     fn index(&self, handle: Handle) -> Result<usize, NetError> {
