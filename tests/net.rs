@@ -218,26 +218,6 @@ fn a_silent_peer_times_the_read_out() {
 }
 
 #[test]
-fn an_adopted_stream_answers_and_refuses_tls() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let (mut peer, _) = listener.accept().unwrap();
-    let mut host = NetHost::new(Tls::default(), Proxy::None);
-
-    let handle = host.adopt(client);
-    host.write(handle, b"ping\n").unwrap();
-    let mut line = String::new();
-    BufReader::new(&mut peer).read_line(&mut line).unwrap();
-    assert_eq!(line, "ping\n");
-
-    peer.write_all(b"pong\n").unwrap();
-    assert_eq!(read_line(&mut host, handle), "pong\n");
-
-    assert!(host.tls_upgrade(handle, "", Vec::new()).is_err());
-}
-
-#[test]
 fn an_unknown_handle_is_refused() {
     let mut host = NetHost::new(Tls::default(), Proxy::None);
 

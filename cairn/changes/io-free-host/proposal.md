@@ -16,7 +16,6 @@ Every application would otherwise write the same answers: TCP through the proxy,
 ## What
 
 - A `net` feature and a `net` module holding `NetHost`, one method per request: `connect`, `tls_upgrade`, `read`, `write`, `close`. An application binds each arm of its vocabulary to the method it wants, or to its own code.
-- `adopt` takes a stream the application opened itself (an in-memory peer in tests, a transport of its own) under a new handle; it stays plain and keeps its own timeouts.
 - A stream is a plain socket secured in place. Under Rustls the session sits beside the socket and ciphers each write and deciphers each read; under Native TLS the session owns the socket. The handle the coroutine holds never changes.
 - `Tls` stays the configuration: provider, crypto, pinned certificate, client certificate. Its ALPN list is not read by the host: each request names its own.
 - The provider choice, the Rustls configuration and the Native TLS connector move out of `Stream::_upgrade_tls` into crate functions both `Stream` and `NetHost` use, unchanged in behaviour.

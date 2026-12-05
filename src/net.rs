@@ -85,19 +85,11 @@ enum NetTransport {
     Broken,
 }
 
-/// The kernel objects a stream sits on, or a stream the application
-/// opened itself.
+/// The kernel objects a stream sits on.
 enum NetSocket {
     Tcp(TcpStream),
     Unix(UnixStream),
-    Adopted(Box<dyn NetAdopted>),
 }
-
-/// A stream [`NetHost::adopt`] takes: anything blocking that reads and
-/// writes, and that may move to another thread with its host.
-pub trait NetAdopted: Read + Write + Send {}
-
-impl<T: Read + Write + Send> NetAdopted for T {}
 
 impl NetHost {
     /// Creates a host connecting through `proxy` and securing its streams
@@ -237,23 +229,6 @@ impl NetHost {
             .transport
             .write(bytes)
             .map_err(NetError::failed)
-    }
-
-    /// Takes a stream the application opened itself (an in-memory peer, a
-    /// socket pair, a transport of its own) under a new handle.
-    ///
-    /// The stream is plain and stays so: a TLS upgrade of it is refused.
-    /// A read timeout is not enforced on it, the stream keeping its own.
-    pub fn adopt(&mut self, stream: impl NetAdopted + 'static) -> Handle {
-        let handle = Handle(self.next);
-        self.next += 1;
-        self.streams.push(NetStream {
-            handle,
-            transport: NetTransport::Plain(NetSocket::Adopted(Box::new(stream))),
-            host: String::new(),
-        });
-
-        handle
     }
 
     /// Drops a stream, closing its socket.
@@ -483,7 +458,6 @@ impl NetSocket {
         match self {
             Self::Tcp(tcp) => tcp.set_read_timeout(timeout),
             Self::Unix(unix) => unix.set_read_timeout(timeout),
-            Self::Adopted(_) => Ok(()),
         }
     }
 }
@@ -493,7 +467,6 @@ impl Read for NetSocket {
         match self {
             Self::Tcp(tcp) => tcp.read(buf),
             Self::Unix(unix) => unix.read(buf),
-            Self::Adopted(stream) => stream.read(buf),
         }
     }
 }
@@ -503,7 +476,6 @@ impl Write for NetSocket {
         match self {
             Self::Tcp(tcp) => tcp.write(buf),
             Self::Unix(unix) => unix.write(buf),
-            Self::Adopted(stream) => stream.write(buf),
         }
     }
 
@@ -511,7 +483,6 @@ impl Write for NetSocket {
         match self {
             Self::Tcp(tcp) => tcp.flush(),
             Self::Unix(unix) => unix.flush(),
-            Self::Adopted(stream) => stream.flush(),
         }
     }
 }
@@ -521,7 +492,6 @@ impl fmt::Debug for NetSocket {
         match self {
             Self::Tcp(tcp) => f.debug_tuple("Tcp").field(tcp).finish(),
             Self::Unix(unix) => f.debug_tuple("Unix").field(unix).finish(),
-            Self::Adopted(_) => f.write_str("Adopted"),
         }
     }
 }
