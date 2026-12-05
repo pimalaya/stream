@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added the `net` feature and `net::NetHost`, the blocking answers to the io-free network requests (connect, TLS upgrade, read, write, close), so a protocol crate on io-free declares no TLS feature and the application picks the provider here.
+- Added network settings per profile to `NetHost`: `connect` takes the `NetProfile` io-free's `NetConnect` names, `set_profile` gives a profile its TLS and proxy (`new` sets profile 0), and a STARTTLS upgrade uses the TLS of the profile its stream opened with, so the backends of one application each connect with the settings of their own configuration.
 
 ## [0.4.1] - 2026-11-21
 

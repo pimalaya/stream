@@ -18,6 +18,10 @@
 //! [`Tls`], resolved once per handshake. The ALPN list of [`Tls`] is never
 //! read: each request names the protocols its own session offers.
 //!
+//! A host holds one [`Tls`] and one [`Proxy`] per [`NetProfile`]: each
+//! connection names its profile, so the backends of one application each
+//! connect with the settings of their own configuration.
+//!
 //! [`NetConnect`]: io_free::net::NetConnect
 //! [`NetTlsUpgrade`]: io_free::net::NetTlsUpgrade
 //! [`NetRead`]: io_free::net::NetRead
@@ -26,6 +30,7 @@
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::{
+    collections::BTreeMap,
     fmt,
     io::{self, Read, Write},
     mem,
@@ -36,8 +41,8 @@ use std::{
 use io_free::{
     buffer::HostBuffers,
     net::{
-        Handle, NetClose, NetConnect, NetEndpoint, NetError, NetIo, NetRead, NetTlsUpgrade,
-        NetWrite, NetYield,
+        Handle, NetClose, NetConnect, NetEndpoint, NetError, NetIo, NetProfile, NetRead,
+        NetTlsUpgrade, NetWrite, NetYield,
     },
     pump::Answer,
     vocab::Yields,
@@ -51,26 +56,34 @@ use crate::{proxy::Proxy, tls::Tls};
 /// The shortest read timeout a socket takes, standing for a zero one.
 const NET_MIN_READ_TIMEOUT: Duration = Duration::from_micros(1);
 
-/// The streams of one application, each behind the handle it was given.
+/// The streams of one application, each behind the handle it was given,
+/// and the network settings of each profile they open with.
 ///
 /// Every failure goes to the coroutine that asked, as a [`NetError`]
 /// keeping its source chain. A read asking a timeout waits that long for
 /// each socket read, then answers [`NetError::TimedOut`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct NetHost {
-    tls: Tls,
-    proxy: Proxy,
+    profiles: BTreeMap<NetProfile, NetSettings>,
     streams: Vec<NetStream>,
     next: u32,
 }
 
-/// One stream: its transport and the host it connected to, the only name
-/// an upgrade may verify.
+/// The network settings of one profile.
+#[derive(Debug)]
+struct NetSettings {
+    tls: Tls,
+    proxy: Proxy,
+}
+
+/// One stream: its transport, the host it connected to, the only name an
+/// upgrade may verify, and the profile whose TLS an upgrade uses.
 #[derive(Debug)]
 struct NetStream {
     handle: Handle,
     transport: NetTransport,
     host: String,
+    profile: NetProfile,
 }
 
 /// A socket, plain or secured.
@@ -91,30 +104,55 @@ enum NetSocket {
     Unix(UnixStream),
 }
 
+impl Default for NetHost {
+    /// A host whose profile 0 takes the default TLS and proxy.
+    fn default() -> Self {
+        Self::new(Tls::default(), Proxy::default())
+    }
+}
+
 impl NetHost {
-    /// Creates a host connecting through `proxy` and securing its streams
-    /// with `tls`.
+    /// Creates a host whose profile 0 connects through `proxy` and
+    /// secures its streams with `tls`.
     pub fn new(tls: Tls, proxy: Proxy) -> Self {
-        Self {
-            tls,
-            proxy,
-            ..Default::default()
-        }
+        let mut host = Self {
+            profiles: BTreeMap::new(),
+            streams: Vec::new(),
+            next: 0,
+        };
+
+        host.set_profile(NetProfile::default(), tls, proxy);
+        host
     }
 
-    /// Opens a stream, running the handshake first when the endpoint is
-    /// TLS.
+    /// Sets the TLS and the proxy of `profile`, replacing those it held.
     ///
-    /// Handles count from 0, so the first stream of a host is the one a
-    /// single-stream client names with its constant handle.
-    pub fn connect(&mut self, endpoint: NetEndpoint) -> Result<Handle, NetError> {
+    /// A stream already open keeps its profile, and an upgrade of it
+    /// takes the TLS the profile holds then.
+    pub fn set_profile(&mut self, profile: NetProfile, tls: Tls, proxy: Proxy) {
+        self.profiles.insert(profile, NetSettings { tls, proxy });
+    }
+
+    /// Opens a stream with the settings of `profile`, running the
+    /// handshake first when the endpoint is TLS.
+    ///
+    /// Fails before opening any socket when the host holds no such
+    /// profile. Handles count from 0, so the first stream of a host is the
+    /// one a single-stream client names with its constant handle.
+    pub fn connect(
+        &mut self,
+        endpoint: NetEndpoint,
+        profile: NetProfile,
+    ) -> Result<Handle, NetError> {
+        let settings = settings(&self.profiles, profile)?;
+
         let (transport, host) = match endpoint {
             NetEndpoint::Tcp { host, port } => {
                 debug!("connect tcp stream");
                 trace!("host: {host}");
                 trace!("port: {port}");
 
-                let tcp = self.proxy.connect(&host, port).map_err(failed)?;
+                let tcp = settings.proxy.connect(&host, port).map_err(failed)?;
                 (NetTransport::Plain(NetSocket::Tcp(tcp)), host)
             }
             NetEndpoint::Tls { host, port, alpn } => {
@@ -122,9 +160,9 @@ impl NetHost {
                 trace!("host: {host}");
                 trace!("port: {port}");
 
-                let tcp = self.proxy.connect(&host, port).map_err(failed)?;
+                let tcp = settings.proxy.connect(&host, port).map_err(failed)?;
                 let socket = NetSocket::Tcp(tcp);
-                (secure(&self.tls, socket, &host, alpn)?, host)
+                (secure(&settings.tls, socket, &host, alpn)?, host)
             }
             NetEndpoint::Unix(path) => {
                 debug!("connect unix stream");
@@ -141,12 +179,14 @@ impl NetHost {
             handle,
             transport,
             host,
+            profile,
         });
 
         Ok(handle)
     }
 
-    /// Secures a plain stream in place, keeping its handle.
+    /// Secures a plain stream in place, keeping its handle, with the TLS
+    /// of the profile it was opened with.
     ///
     /// Only the host the stream connected to is verified. Bytes the
     /// coroutine left unread are refused before this is asked, so none
@@ -159,6 +199,7 @@ impl NetHost {
     ) -> Result<(), NetError> {
         let i = self.index(handle)?;
         let stream = &mut self.streams[i];
+        let settings = settings(&self.profiles, stream.profile)?;
 
         if stream.host != host {
             let err = format!(
@@ -174,7 +215,7 @@ impl NetHost {
 
         match mem::replace(&mut stream.transport, NetTransport::Broken) {
             NetTransport::Plain(NetSocket::Tcp(tcp)) => {
-                stream.transport = secure(&self.tls, NetSocket::Tcp(tcp), host, alpn)?;
+                stream.transport = secure(&settings.tls, NetSocket::Tcp(tcp), host, alpn)?;
                 Ok(())
             }
             transport => {
@@ -250,7 +291,7 @@ impl NetHost {
         mut answer: Answer<'_, V, B>,
     ) {
         match ask {
-            NetYield::Connect(endpoint) => match self.connect(endpoint) {
+            NetYield::Connect((endpoint, profile)) => match self.connect(endpoint, profile) {
                 Ok(handle) => answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle))),
                 Err(err) => answer.fail::<NetConnect>(err),
             },
@@ -288,6 +329,18 @@ impl NetHost {
         let unknown = || io::Error::new(io::ErrorKind::NotFound, "Unknown stream");
         i.ok_or_else(|| NetError::failed(unknown()))
     }
+}
+
+/// The settings `profiles` hold for `profile`, a request naming another
+/// failing.
+fn settings(
+    profiles: &BTreeMap<NetProfile, NetSettings>,
+    profile: NetProfile,
+) -> Result<&NetSettings, NetError> {
+    profiles.get(&profile).ok_or_else(|| {
+        let err = format!("Unknown network profile {}", profile.0);
+        NetError::failed(io::Error::new(io::ErrorKind::NotFound, err))
+    })
 }
 
 /// Runs a client handshake for `host` over `socket` with the provider

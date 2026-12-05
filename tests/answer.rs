@@ -14,7 +14,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffers,
     io::Io,
-    net::{Handle, NetEndpoint, NetError},
+    net::{Handle, NetEndpoint, NetError, NetProfile},
     pump::{Pump, PumpState},
     vocab,
 };
@@ -52,7 +52,7 @@ async fn echo(io: Io<App>, port: u16) -> Result<(Handle, Vec<u8>), NetError> {
         port,
     };
 
-    let handle = io.connect(endpoint).await?;
+    let handle = io.connect(endpoint, NetProfile::default()).await?;
     io.write(handle, &[b"hello\n"]).await?;
 
     let line = io

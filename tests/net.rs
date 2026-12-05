@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use io_free::net::{Handle, NetEndpoint, NetError};
+use io_free::net::{Handle, NetEndpoint, NetError, NetProfile};
 use pimalaya_stream::{
     net::NetHost,
     proxy::Proxy,
@@ -153,7 +153,7 @@ fn implicit_tls_negotiates_the_asked_alpn() {
         port,
         alpn: vec!["smtp".into()],
     };
-    let handle = host.connect(endpoint).unwrap();
+    let handle = host.connect(endpoint, NetProfile::default()).unwrap();
     host.write(handle, b"ping\r\n").unwrap();
 
     assert_eq!(read_line(&mut host, handle), "smtp ping\r\n");
@@ -169,7 +169,7 @@ fn starttls_secures_the_stream_under_its_handle() {
         host: "localhost".into(),
         port,
     };
-    let handle = host.connect(endpoint).unwrap();
+    let handle = host.connect(endpoint, NetProfile::default()).unwrap();
     host.write(handle, b"STARTTLS\r\n").unwrap();
     assert_eq!(read_line(&mut host, handle), "220 Go\r\n");
 
@@ -191,7 +191,7 @@ fn an_upgrade_naming_another_host_is_refused() {
         host: "localhost".into(),
         port,
     };
-    let handle = host.connect(endpoint).unwrap();
+    let handle = host.connect(endpoint, NetProfile::default()).unwrap();
     let refused = host.tls_upgrade(handle, "example.org", Vec::new());
 
     let err = refused.unwrap_err().to_string();
@@ -208,7 +208,7 @@ fn a_silent_peer_times_the_read_out() {
         host: "127.0.0.1".into(),
         port,
     };
-    let handle = host.connect(endpoint).unwrap();
+    let handle = host.connect(endpoint, NetProfile::default()).unwrap();
     let (_peer, _) = listener.accept().unwrap();
 
     let mut buf = [0u8; 8];
@@ -225,6 +225,81 @@ fn an_unknown_handle_is_refused() {
     assert!(host.read(Handle(7), &mut [0u8; 1], None).is_err());
 }
 
+/// A host whose profile 0 trusts the system roots alone and whose profile
+/// 1 trusts the run's CA.
+fn two_profiles(pki: &Pki) -> NetHost {
+    let system = Tls {
+        provider: Some(TlsProvider::Rustls),
+        ..Default::default()
+    };
+    let private = Tls {
+        provider: Some(TlsProvider::Rustls),
+        server: Some(TlsServer {
+            cert: pki.ca.clone(),
+        }),
+        ..Default::default()
+    };
+
+    let mut host = NetHost::new(system, Proxy::None);
+    host.set_profile(NetProfile(1), private, Proxy::None);
+    host
+}
+
+#[test]
+fn each_profile_connects_with_its_own_trust() {
+    let pki = pki("profiles-implicit");
+    let mut host = two_profiles(&pki);
+    let endpoint = |port| NetEndpoint::Tls {
+        host: "localhost".into(),
+        port,
+        alpn: vec!["smtp".into()],
+    };
+
+    let handle = host.connect(endpoint(serve(&pki, false)), NetProfile(1));
+    let handle = handle.unwrap();
+    host.write(handle, b"ping\r\n").unwrap();
+    assert_eq!(read_line(&mut host, handle), "smtp ping\r\n");
+
+    let refused = host.connect(endpoint(serve(&pki, false)), NetProfile(0));
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+#[test]
+fn an_upgrade_takes_the_tls_of_its_streams_profile() {
+    let pki = pki("profiles-starttls");
+    let mut host = two_profiles(&pki);
+    let starttls = |host: &mut NetHost, profile| {
+        let endpoint = NetEndpoint::Tcp {
+            host: "localhost".into(),
+            port: serve(&pki, true),
+        };
+        let handle = host.connect(endpoint, profile).unwrap();
+        host.write(handle, b"STARTTLS\r\n").unwrap();
+        assert_eq!(read_line(host, handle), "220 Go\r\n");
+        host.tls_upgrade(handle, "localhost", vec!["smtp".into()])
+    };
+
+    assert!(starttls(&mut host, NetProfile(1)).is_ok());
+    assert!(starttls(&mut host, NetProfile(0)).is_err());
+}
+
+#[test]
+fn an_unknown_profile_is_refused_before_connecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut host = NetHost::new(Tls::default(), Proxy::None);
+
+    let endpoint = NetEndpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port,
+    };
+    let refused = host.connect(endpoint, NetProfile(9));
+    assert!(refused.is_err(), "{refused:?}");
+
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err(), "a socket was opened");
+}
+
 #[cfg(feature = "native-tls")]
 #[test]
 fn native_tls_secures_the_same_way() {
@@ -236,7 +311,7 @@ fn native_tls_secures_the_same_way() {
         host: "localhost".into(),
         port,
     };
-    let handle = host.connect(endpoint).unwrap();
+    let handle = host.connect(endpoint, NetProfile::default()).unwrap();
     host.write(handle, b"STARTTLS\r\n").unwrap();
     assert_eq!(read_line(&mut host, handle), "220 Go\r\n");
 

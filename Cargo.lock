@@ -477,7 +477,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#04713853f393577fd136519add6adb8f16b1171d"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#bcd83ccaec8a220d5901860bab107b473187539e"
 
 [[package]]
 name = "io-proxy"
