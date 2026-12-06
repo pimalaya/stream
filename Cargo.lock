@@ -482,10 +482,10 @@ source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#d0ef73b725
 [[package]]
 name = "io-proxy"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08d43e8139aa88f8248928a607a60767b93fc4bebf1e1d36ce761554b7397b3c"
+source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#c53ebc4aaff1830acc9c38c6059c2163774f7d58"
 dependencies = [
  "base64-codec",
+ "io-free",
  "log",
  "secrecy",
  "thiserror",
@@ -803,6 +803,7 @@ dependencies = [
  "io-proxy",
  "log",
  "native-tls",
+ "percent-encoding",
  "rcgen",
  "rustls",
  "rustls-platform-verifier",

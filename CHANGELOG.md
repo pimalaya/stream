@@ -32,9 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added the `time` feature and `time::TimeHost`, the answers to io-free's `TimeNow` (a monotonic clock from the host's creation) and `TimeSleep`, interruptible from another thread through a shared flag (`TimeHost::interruptible`), with `answer_now` and `answer_sleep`; an interruptible sleep runs to a deadline, so its steps never add up their oversleep.
 
+### Changed
+
+- Moved to io-proxy's io-free coroutines (its `coroutine-v2` branch, taken by a git pin): `proxy::Proxy` runs the SOCKS5 and HTTP `CONNECT` handshakes through io-proxy's blocking pump, under the same connect, read and write deadlines and the same error contexts. The socket still starts at the target's first byte, the pump reading one byte at a time.
+
+  A proxy closing the stream mid-handshake now fails with the handshake's own end-of-stream error (`SOCKS5 connect failed: reached unexpected EOF`, `HTTP CONNECT failed: reached unexpected EOF`) under the same context, instead of an `UnexpectedEof` I/O error.
+
 ### Fixed
 
 - Fixed `proxy::Proxy::from_url` errors printing the whole proxy URL, password included, which the default proxy logged at debug for a malformed `all_proxy` or `https_proxy`. An error now shows the scheme, host and port of the URL only, and nothing of a URL that fails to parse.
+
+- Fixed `proxy::Proxy::from_url` sending the username and the password of a proxy URL percent-encoded, so a credential holding a reserved character (`al%40ice` for `al@ice`) never authenticated. Both are now percent-decoded as UTF-8, and a URL whose credentials could never authenticate fails to parse, the error naming the proxy and the cause, never the credential: a credential that does not decode, SOCKS5 credentials outside the 1 to 255 bytes of RFC 1929 (`socks5://user@host`, with no password, included, where the connect used to send an empty password), an HTTP username holding a colon.
 
 ## [0.4.1] - 2026-11-21
 

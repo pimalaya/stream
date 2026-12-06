@@ -14,11 +14,12 @@
 //! intentionally unsupported: it would leak proxy awareness into the HTTP
 //! layer, and every Pimalaya HTTP backend is HTTPS.
 //!
-//! The handshakes themselves live in the `io-proxy` crate (I/O-free
+//! The handshakes themselves live in the `io-proxy` crate (io-free
 //! coroutines for SOCKS5 and HTTP `CONNECT`); this module only owns the
 //! config concerns: resolving [`Proxy::System`] from the
-//! environment, `no_proxy` bypass and URL parsing, and drives those
-//! coroutines over the socket.
+//! environment, `no_proxy` bypass and URL parsing, and runs those
+//! coroutines over the socket with io-proxy's blocking pump, which reads
+//! one byte at a time so the socket starts at the tunnel's first byte.
 //!
 //! Logging follows the crate rules: debug marks the connect decision
 //! (kind, proxy endpoint, source). Credentials never reach the logs.
@@ -30,14 +31,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-#[cfg(feature = "net")]
-use io_proxy::client::ProxyClientError;
 use io_proxy::{
-    client::{connect_http, connect_socks5},
-    http::connect::HttpCredentials,
-    socks::v5::{address::Socks5Address, auth::Socks5Credentials},
+    client::{HANDLE, IO, run},
+    http::connect::{HttpCredentials, http_connect},
+    socks::v5::{address::Socks5Address, auth::Socks5Credentials, connect::socks5_connect},
 };
 use log::debug;
+use percent_encoding::percent_decode_str;
 use secrecy::SecretString;
 use url::Url;
 
@@ -93,6 +93,14 @@ impl Proxy {
     /// `socks5`, `socks5h` and `socks` map to [`Self::Socks5`]; `http`
     /// and `https` map to [`Self::Http`] (`CONNECT` tunnelling).
     ///
+    /// A username makes credentials, the password empty when absent. Both
+    /// are percent-decoded as UTF-8, so `al%40ice` authenticates as
+    /// `al@ice`. Credentials that could never authenticate fail here: a
+    /// username or password that does not decode, SOCKS5 credentials
+    /// outside the 1 to 255 bytes of RFC 1929 (a username without a
+    /// password included), an HTTP username holding a colon, which RFC
+    /// 7617 forbids.
+    ///
     /// An error shows the scheme, host and port of the URL only, never
     /// its userinfo, path or query, which may hold credentials.
     pub fn from_url(raw: &str) -> Result<Self> {
@@ -105,18 +113,51 @@ impl Proxy {
 
         let auth = match url.username() {
             "" => None,
-            user => Some(ProxyAuth {
-                user: user.to_string(),
-                pass: SecretString::from(url.password().unwrap_or_default().to_string()),
-            }),
+            user => {
+                let user = percent_decode_str(user)
+                    .decode_utf8()
+                    .ok()
+                    .with_context(|| {
+                        let location = url_location(&url);
+                        format!("proxy url {location} has a username that is not UTF-8")
+                    })?;
+                let pass = url.password().unwrap_or_default();
+                let pass = percent_decode_str(pass)
+                    .decode_utf8()
+                    .ok()
+                    .with_context(|| {
+                        let location = url_location(&url);
+                        format!("proxy url {location} has a password that is not UTF-8")
+                    })?;
+
+                Some(ProxyAuth {
+                    user: user.into_owned(),
+                    pass: SecretString::from(pass.into_owned()),
+                })
+            }
         };
 
         match url.scheme() {
             "socks5" | "socks5h" | "socks" => {
+                if let Some(auth) = &auth {
+                    Socks5Credentials::new(&auth.user, auth.pass.clone()).with_context(|| {
+                        let location = url_location(&url);
+                        format!("proxy url {location} has invalid SOCKS5 credentials")
+                    })?;
+                }
+
                 let port = url.port().unwrap_or(1080);
                 Ok(Self::Socks5 { host, port, auth })
             }
             "http" | "https" => {
+                if auth.as_ref().is_some_and(|auth| auth.user.contains(':')) {
+                    bail!(
+                        "proxy url {} has a username holding a colon, which Basic \
+                         authentication cannot carry",
+                        url_location(&url)
+                    );
+                }
+
                 let port = url.port().unwrap_or(8080);
                 Ok(Self::Http { host, port, auth })
             }
@@ -188,7 +229,8 @@ impl Proxy {
                     Some(auth) => Some(Socks5Credentials::new(&auth.user, auth.pass.clone())?),
                     None => None,
                 };
-                connect_socks5(&mut tcp, target, credentials)
+                let handshake = socks5_connect(IO, HANDLE, &target, credentials.as_ref());
+                run(&mut tcp, handshake)
                     .with_context(|| format!("socks5 handshake to {host}:{port}"))?;
                 Ok(tcp)
             }
@@ -204,7 +246,8 @@ impl Proxy {
                 let credentials = auth
                     .as_ref()
                     .map(|auth| HttpCredentials::new(&auth.user, auth.pass.clone()));
-                connect_http(&mut tcp, host, port, credentials)
+                let handshake = http_connect(IO, HANDLE, host, port, credentials.as_ref());
+                run(&mut tcp, handshake)
                     .with_context(|| format!("http connect to {host}:{port}"))?;
                 Ok(tcp)
             }
@@ -338,38 +381,36 @@ fn tcp_bound(tcp: &TcpStream, timeout: Option<Duration>) -> Result<()> {
 /// Whether `err` comes from a socket operation whose timeout passed: a
 /// timeout reads as [`io::ErrorKind::TimedOut`] or, on Unix,
 /// [`io::ErrorKind::WouldBlock`].
+///
+/// A proxy handshake's socket failure is in the chain too: io-proxy answers
+/// it to the handshake as the source of its `NetError::Failed`, itself the
+/// source of the handshake's `Net` error.
 #[cfg(feature = "net")]
 pub(crate) fn timed_out(err: &anyhow::Error) -> bool {
-    let timeout = |err: &io::Error| {
-        matches!(
-            err.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        )
-    };
-
     err.chain().any(|err| {
-        if let Some(err) = err.downcast_ref::<io::Error>() {
-            return timeout(err);
-        }
-
-        matches!(
-            err.downcast_ref::<ProxyClientError>(),
-            Some(ProxyClientError::Io(err)) if timeout(err)
-        )
+        err.downcast_ref::<io::Error>().is_some_and(|err| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        })
     })
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{ErrorKind, Read, Write},
+        io::{Read, Write},
         net::{Shutdown, TcpListener},
         sync::Mutex,
         thread::{self, JoinHandle},
         time::Duration,
     };
 
-    use io_proxy::client::ProxyClientError;
+    use io_proxy::{
+        client::ProxyClientError, http::connect::HttpConnectError,
+        socks::v5::connect::Socks5ConnectError,
+    };
     use log::{LevelFilter, Log, Metadata, Record};
     use secrecy::ExposeSecret;
 
@@ -388,6 +429,65 @@ mod tests {
             }
             other => panic!("expected socks5, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn from_url_percent_decodes_credentials() {
+        let proxy = Proxy::from_url("socks5://al%40ice:p%3Ass@host").unwrap();
+        let Proxy::Socks5 { auth, .. } = proxy else {
+            panic!("expected socks5, got {proxy:?}");
+        };
+        let auth = auth.unwrap();
+        assert_eq!(auth.user, "al@ice");
+        assert_eq!(auth.pass.expose_secret(), "p:ss");
+
+        let proxy = Proxy::from_url("http://al%C3%AFce:p%20ss@host").unwrap();
+        let Proxy::Http { auth, .. } = proxy else {
+            panic!("expected http, got {proxy:?}");
+        };
+        let auth = auth.unwrap();
+        assert_eq!(auth.user, "al\u{ef}ce");
+        assert_eq!(auth.pass.expose_secret(), "p ss");
+    }
+
+    #[test]
+    fn from_url_refuses_credentials_that_cannot_authenticate() {
+        let err = Proxy::from_url("socks5://al%FFice:hunter2@proxy.corp").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "proxy url socks5://proxy.corp has a username that is not UTF-8"
+        );
+
+        let err = Proxy::from_url("socks5://alice:hunt%FFer2@proxy.corp").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "proxy url socks5://proxy.corp has a password that is not UTF-8"
+        );
+
+        let err = Proxy::from_url("socks5://alice@proxy.corp:1080").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "proxy url socks5://proxy.corp:1080 has invalid SOCKS5 credentials: \
+             SOCKS5 password empty (min 1 byte)"
+        );
+
+        let err = Proxy::from_url("http://al%3Aice:hunter2@proxy.corp").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "proxy url http://proxy.corp has a username holding a colon, which \
+             Basic authentication cannot carry"
+        );
+    }
+
+    #[test]
+    fn from_url_takes_http_user_without_password() {
+        let proxy = Proxy::from_url("http://alice@proxy.corp").unwrap();
+        let Proxy::Http { auth, .. } = proxy else {
+            panic!("expected http, got {proxy:?}");
+        };
+        let auth = auth.unwrap();
+        assert_eq!(auth.user, "alice");
+        assert_eq!(auth.pass.expose_secret(), "");
     }
 
     #[test]
@@ -534,7 +634,7 @@ mod tests {
         assert!(
             matches!(
                 err.downcast_ref(),
-                Some(ProxyClientError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof
+                Some(ProxyClientError::Socks5(Socks5ConnectError::Eof))
             ),
             "got {err:?}"
         );
@@ -555,7 +655,7 @@ mod tests {
         assert!(
             matches!(
                 err.downcast_ref(),
-                Some(ProxyClientError::Io(err)) if err.kind() == ErrorKind::UnexpectedEof
+                Some(ProxyClientError::Http(HttpConnectError::Eof))
             ),
             "got {err:?}"
         );

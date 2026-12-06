@@ -8,7 +8,7 @@
 
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::PathBuf,
     sync::Arc,
@@ -561,6 +561,77 @@ fn a_silent_socks5_proxy_fails_the_connect_within_the_deadline() {
         matches!(connected, Err(NetError::TimedOut)),
         "{connected:?}"
     );
+}
+
+/// Serves one connection as a proxy: for each exchange, reads exactly the
+/// given number of bytes, then answers its bytes in one write. Keeps the
+/// connection open until the client closes it.
+fn serve_proxy(exchanges: Vec<(usize, Vec<u8>)>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+
+        for (n, reply) in exchanges {
+            let mut request = vec![0; n];
+            tcp.read_exact(&mut request).unwrap();
+            tcp.write_all(&reply).unwrap();
+        }
+
+        let _ = tcp.read_to_end(&mut Vec::new());
+    });
+
+    port
+}
+
+/// The target's greeting, sent by the proxy in the same write as its reply.
+const NET_GREETING: &[u8] = b"* OK IMAP4rev1 ready\r\n";
+
+#[test]
+fn a_greeting_sent_with_the_http_proxy_reply_reaches_the_coroutine() {
+    let request = "CONNECT imap.example.org:143 HTTP/1.1\r\nHost: imap.example.org:143\r\n\r\n";
+    let mut reply = b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec();
+    reply.extend_from_slice(NET_GREETING);
+    let port = serve_proxy(vec![(request.len(), reply)]);
+
+    let proxy = Proxy::Http {
+        host: "127.0.0.1".into(),
+        port,
+        auth: None,
+    };
+    let mut host = bounded(NetHost::new(Tls::default(), proxy));
+    host.set_read_timeout(Some(NET_DEADLINE_BOUND));
+    let endpoint = NetEndpoint::Tcp {
+        host: "imap.example.org".into(),
+        port: 143,
+    };
+    let handle = host.connect(endpoint, NetProfile::default()).unwrap();
+
+    assert_eq!(read_line(&mut host, handle).as_bytes(), NET_GREETING);
+}
+
+#[test]
+fn a_greeting_sent_with_the_socks5_proxy_reply_reaches_the_coroutine() {
+    let request = 3 + 2 + "imap.example.org".len() + 2;
+    let mut reply = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    reply.extend_from_slice(NET_GREETING);
+    let port = serve_proxy(vec![(3, vec![0x05, 0x00]), (request, reply)]);
+
+    let proxy = Proxy::Socks5 {
+        host: "127.0.0.1".into(),
+        port,
+        auth: None,
+    };
+    let mut host = bounded(NetHost::new(Tls::default(), proxy));
+    host.set_read_timeout(Some(NET_DEADLINE_BOUND));
+    let endpoint = NetEndpoint::Tcp {
+        host: "imap.example.org".into(),
+        port: 143,
+    };
+    let handle = host.connect(endpoint, NetProfile::default()).unwrap();
+
+    assert_eq!(read_line(&mut host, handle).as_bytes(), NET_GREETING);
 }
 
 /// More bytes than the loopback socket buffers of both ends hold.
