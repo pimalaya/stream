@@ -93,7 +93,7 @@ Loopback targets SHALL always bypass the proxy, a proxy having no way to reach t
 
 ### Requirement: Proxy URLs
 
-A proxy SHALL be namable as a URL. `socks5`, `socks5h` and `socks` mean SOCKS5 and default to port 1080; `http` means HTTP `CONNECT` and defaults to port 8080. The URL parser drops a port equal to its scheme's default, so `http://proxy:80` reads as naming no port and reaches port 8080, not 80: a defect, open. `https` SHALL be rejected, with or without credentials: it means TLS between the client and the proxy, which is not supported, and taking it as plain HTTP would send credentials believed encrypted in clear; the error SHALL say that TLS to the proxy is not supported and that a proxy speaking plain HTTP is named `http://`. Any other scheme SHALL be rejected. A username in the URL SHALL become proxy credentials, the password empty when the URL has none, held as a secret and kept out of `Debug` output and logs. The username and the password SHALL be percent-decoded as UTF-8 before they reach a handshake, so a reserved character a URL must encode authenticates as itself.
+A proxy SHALL be namable as a URL. `socks5`, `socks5h` and `socks` mean SOCKS5 and default to port 1080; `http` means HTTP `CONNECT` and defaults to port 8080. A port the URL names SHALL be the port reached, the scheme's own default included: `http://proxy:80` reaches port 80, though the URL parser drops a port equal to its scheme's default. `https` SHALL be rejected, with or without credentials: it means TLS between the client and the proxy, which is not supported, and taking it as plain HTTP would send credentials believed encrypted in clear; the error SHALL say that TLS to the proxy is not supported and that a proxy speaking plain HTTP is named `http://`. Any other scheme SHALL be rejected. A username in the URL SHALL become proxy credentials, the password empty when the URL has none, held as a secret and kept out of `Debug` output and logs. The username and the password SHALL be percent-decoded as UTF-8 before they reach a handshake, so a reserved character a URL must encode authenticates as itself.
 
 Credentials that could never authenticate SHALL fail the parse: a username or a password that does not decode as UTF-8, SOCKS5 credentials outside the 1 to 255 bytes RFC 1929 carries per field (a username without a password included), and an HTTP username holding a colon, which RFC 7617 forbids.
 
@@ -123,6 +123,11 @@ An error about a proxy URL, and so the error of a malformed environment variable
 - GIVEN `https://alice:secret@proxy:3128`, or `https://proxy:3128`
 - WHEN it is parsed
 - THEN it fails with `` proxy url https://proxy:3128 asks for TLS to the proxy, which is not supported: a proxy speaking plain HTTP is named `http://` ``, without the credentials
+
+#### Scenario: An explicit default port
+- GIVEN `http://proxy.corp:80`
+- WHEN it is parsed
+- THEN it names an HTTP proxy on port 80, where `http://proxy.corp` names port 8080
 
 ### Requirement: The tunnel starts at the target's first byte
 

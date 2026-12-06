@@ -38,7 +38,7 @@ enum StreamKind {
     Tcp(TcpStream),
     Unix(UnixStream),
     #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
-    Rustls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+    Rustls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
     #[cfg(feature = "native-tls")]
     NativeTls(native_tls::TlsStream<TcpStream>),
 }
@@ -205,7 +205,7 @@ impl Stream {
                 let conn = ClientConnection::new(Arc::new(config), server_name)?;
 
                 debug!("tls stream connected");
-                Ok(StreamKind::Rustls(StreamOwned::new(conn, tcp)))
+                Ok(StreamKind::Rustls(Box::new(StreamOwned::new(conn, tcp))))
             }
 
             #[cfg(feature = "native-tls")]

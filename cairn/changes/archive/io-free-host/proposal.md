@@ -28,7 +28,7 @@ None move by this change alone. io-smtp on io-free and himalaya are the first to
 
 ## Why its siblings stay active
 
-This change and the ones built on it on the `coroutine-v2` branch (net-profiles, zero-timeout-read, proxy-url-redaction, connect-and-write-deadlines, one-answer-per-group, fs-and-time-hosts) stay active on purpose: the branch is the family migration's working line, its crates taking each other by git pins, and its `NetHost`, `FsHost`, `TimeHost` and `ProcessHost` keep moving while the ports land. They fold together, into cairn/spec and one log entry each, when the branch lands on master; folding one by one would rewrite the same spec files several times for a surface still in review.
+This change and the ones built on it on the `coroutine-v2` branch (net-profiles, zero-timeout-read, proxy-url-redaction, connect-and-write-deadlines, one-answer-per-group, fs-and-time-hosts) stayed active on purpose: the branch was the family migration's working line, its crates taking each other by git pins, and its `NetHost`, `FsHost`, `TimeHost` and `ProcessHost` kept moving while the ports landed. They were folded together on 2026-12-06, into cairn/spec and one log entry each, rather than one by one, which would have rewritten the same spec files several times for a surface still in review.
 
 ## Open
 

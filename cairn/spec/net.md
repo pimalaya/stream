@@ -52,12 +52,17 @@ Under the `net` feature, `NetHost` SHALL answer the io-free network requests for
 
 ### Requirement: Connect and write deadlines
 
-`NetHost` SHALL hold a connect timeout and a write timeout for all its profiles, both `None` by default, set by `set_connect_timeout` and `set_write_timeout`. Under a connect timeout, each socket operation of opening a stream SHALL wait that long at most: the TCP connect to each address the name resolves to, the connect and the handshake of a proxy, and the TLS handshake of an implicit TLS endpoint and of `tls_upgrade`, under each TLS provider. The socket SHALL lose those timeouts once the stream is open or secured; when it cannot, the request SHALL be answered as it came and the stream dropped, its next request failing. Under a write timeout, each socket write of `write` SHALL wait that long at most, the timeout removed after under the same rule, and a write timing out SHALL drop its stream. A timeout passing SHALL answer `NetError::TimedOut`, and a zero timeout SHALL stand for the shortest a socket takes. Without timeouts, connects and writes SHALL wait as long as the peer takes. The name resolution and the connect of a Unix-domain socket are not bounded, std offering no timeout for either.
+`NetHost` SHALL hold a connect timeout and a write timeout for all its profiles, both `None` by default, set by `set_connect_timeout` and `set_write_timeout`. Under a connect timeout, each socket operation of opening a stream SHALL wait that long at most: the TCP connect to each address the name resolves to, the connect and the handshake of a proxy, and the TLS handshake of an implicit TLS endpoint and of `tls_upgrade`, under each TLS provider. The socket SHALL lose those timeouts once the stream is open or secured; when it cannot, the request SHALL be answered as it came and the stream dropped, its next request failing. Under a write timeout, each socket write of `write` SHALL wait that long at most, the timeout removed after under the same rule, and a write timing out SHALL drop its stream. Under rustls, the records a session sends while `read` reads (an alert refusing a TLS 1.2 renegotiation) SHALL wait the write timeout too, a write failing there dropping the stream; rustls holds a key update back for the next write, and native-tls writes as its platform library decides. A timeout passing SHALL answer `NetError::TimedOut`, and a zero timeout SHALL stand for the shortest a socket takes. Without timeouts, connects and writes SHALL wait as long as the peer takes. The connect timeout bounds each address apart, so a name resolving to several addresses may take it once per address. The name resolution and the connect of a Unix-domain socket are not bounded, std offering no timeout for either: only the system resolver's own timeouts end a resolution.
 
 #### Scenario: A server that never answers the ClientHello
 - GIVEN a host with a connect timeout of 100 ms
 - WHEN it connects to a TLS endpoint that accepts the connection and sends nothing
 - THEN the connect answers `TimedOut` within seconds, not when the server closes
+
+#### Scenario: A TLS read writing to a peer that reads nothing
+- GIVEN a host with a write timeout of 100 ms and a rustls stream whose peer reads nothing, its socket buffers full
+- WHEN a read processes a record the session must answer
+- THEN the read answers `TimedOut` within seconds and the stream is dropped, its next request failing
 
 #### Scenario: A peer that stops reading
 - GIVEN a host with a write timeout of 100 ms and a stream whose peer reads nothing

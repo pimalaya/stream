@@ -164,7 +164,7 @@ impl Proxy {
                     })?;
                 }
 
-                let port = url.port().unwrap_or(1080);
+                let port = url_port(raw, &url).unwrap_or(1080);
                 Ok(Self::Socks5 { host, port, auth })
             }
             "http" => {
@@ -176,7 +176,7 @@ impl Proxy {
                     );
                 }
 
-                let port = url.port().unwrap_or(8080);
+                let port = url_port(raw, &url).unwrap_or(8080);
                 Ok(Self::Http { host, port, auth })
             }
             other => bail!(
@@ -387,6 +387,31 @@ fn url_location(url: &Url) -> String {
     }
 }
 
+/// The port the proxy URL `raw`, parsed as `url`, names, if any.
+///
+/// The URL parser drops a port equal to its scheme's default, so the
+/// authority of `raw` tells an explicit `http://proxy:80` from a bare
+/// `http://proxy`, which takes the proxy default instead.
+fn url_port(raw: &str, url: &Url) -> Option<u16> {
+    if let Some(port) = url.port() {
+        return Some(port);
+    }
+
+    let (_, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = host.rsplit_once(']').map_or(host, |(_, port)| port);
+    let (_, digits) = host.rsplit_once(':')?;
+
+    if digits.trim().is_empty() {
+        return None;
+    }
+
+    url.port_or_known_default()
+}
+
 /// Connects to `host:port`, trying each address it resolves to for
 /// `timeout` at most, the last failure answering when none connects.
 fn tcp_connect(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<TcpStream> {
@@ -540,6 +565,28 @@ mod tests {
             }
             other => panic!("expected http, got {other:?}"),
         }
+    }
+
+    /// The URL parser drops a port equal to its scheme's default: an
+    /// explicit `:80` still names port 80, never the 8080 of no port.
+    #[test]
+    fn from_url_keeps_an_explicit_default_port() {
+        for raw in [
+            "http://proxy.corp:80",
+            "http://alice:secret@proxy.corp:80/",
+            "http://[::1]:80",
+        ] {
+            let proxy = Proxy::from_url(raw).unwrap();
+            assert!(
+                matches!(proxy, Proxy::Http { port: 80, .. }),
+                "{raw}: {proxy:?}"
+            );
+        }
+
+        let proxy = Proxy::from_url("http://[::1]").unwrap();
+        assert!(matches!(proxy, Proxy::Http { port: 8080, .. }), "{proxy:?}");
+        let proxy = Proxy::from_url("http://proxy.corp:/").unwrap();
+        assert!(matches!(proxy, Proxy::Http { port: 8080, .. }), "{proxy:?}");
     }
 
     #[test]

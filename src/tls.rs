@@ -5,10 +5,11 @@
 //! underlying TLS backend types (`rustls`, `native-tls`) never escape this
 //! crate.
 //!
-//! ALPN lives on [`Rustls`] rather than [`Tls`] because `native-tls` does
-//! not expose an ALPN option. Protocol crates (`io-imap`, `io-smtp`, ...)
-//! ship `default_alpn()` helpers so config layers can populate
-//! `rustls.alpn` before calling `connect_tls`.
+//! ALPN lives on [`Rustls`] rather than [`Tls`] because only
+//! [`Stream`](crate::stream::Stream) reads it, and offers it under rustls
+//! alone. `NetHost` never reads it: each handshake
+//! offers the identifiers its request names, under rustls and native-tls
+//! alike, the `net` feature turning on native-tls's ALPN support.
 //!
 //! [`Stream::connect_tls`]: crate::stream::Stream::connect_tls
 //! [`Stream::upgrade_tls`]: crate::stream::Stream::upgrade_tls
@@ -67,8 +68,8 @@ pub struct Rustls {
     /// `aws-lc-rs`.
     pub crypto: Option<RustlsCrypto>,
     /// ALPN protocol identifiers offered during the handshake (e.g.
-    /// `vec!["imap".into()]`). An empty vec skips ALPN negotiation. Ignored
-    /// by `native-tls`.
+    /// `vec!["imap".into()]`). An empty vec skips ALPN negotiation. Read by
+    /// `Stream` under rustls only, never by `native-tls` nor by `NetHost`.
     pub alpn: Vec<String>,
 }
 

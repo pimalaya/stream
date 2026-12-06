@@ -23,7 +23,7 @@ The environment resolution logged at debug and skipped any variable that failed 
 
 ## Why a change of its own
 
-The fix is small and could ride in io-proxy-coroutine-v2, but it is a breaking owner ruling independent of the io-proxy port (it applies to master as is), so it stays separable for review and for the log. It stays active until `coroutine-v2` lands on master, as the other changes of this branch do.
+The fix is small and could ride in io-proxy-coroutine-v2, but it is a breaking owner ruling independent of the io-proxy port (it applies to master as is), so it stays separable for review and for the log. It was folded on 2026-12-06, with the other changes of this branch.
 
 Its delta restates the whole "Proxy URLs" requirement, which io-proxy-coroutine-v2 (percent-decoding, credentials refused at the parse) and proxy-url-redaction (errors showing scheme, host and port only) both modify too, each from master's text and without the other's sentences. The text here composes the three and replaces proxy-url-redaction's scenario of a malformed variable's debug record (that record no longer exists: the variable fails the connection), so fold it last.
 

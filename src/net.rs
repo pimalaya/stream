@@ -144,23 +144,25 @@ impl NetHost {
     /// operation of it waits `timeout` at most, then the request answers
     /// [`NetError::TimedOut`].
     ///
-    /// It bounds the TCP connect to each address the host resolves to,
-    /// the connect and the handshake of a proxy, and the TLS handshake of
-    /// a TLS endpoint or of a [`NetHost::tls_upgrade`]. The socket loses
-    /// these timeouts once the stream is secured or open; when it cannot,
-    /// the request is answered as it came and the stream is dropped, its
-    /// next request failing.
+    /// It bounds the TCP connect to each address the host resolves to, so
+    /// a name with several addresses may take that long for each, the
+    /// connect and the handshake of a proxy, and the TLS handshake of a TLS
+    /// endpoint or of a [`NetHost::tls_upgrade`]. The socket loses these
+    /// timeouts once the stream is secured or open; when it cannot, the
+    /// request is answered as it came and the stream is dropped.
     ///
-    /// `None`, the default, waits for ever, as the name resolution and the
-    /// connect of a Unix-domain socket always do. A zero timeout stands
-    /// for the shortest a socket takes.
+    /// `None`, the default, waits for ever. The name resolution, bounded by
+    /// the system resolver's own timeouts only, and the connect of a
+    /// Unix-domain socket never take it: std offers no timeout for either.
+    /// A zero timeout stands for the shortest a socket takes.
     pub fn set_connect_timeout(&mut self, timeout: Option<Duration>) {
         self.connect_timeout = timeout;
     }
 
     /// Bounds each [`NetHost::write`], whatever its stream: each socket
     /// write waits `timeout` at most, then the write answers
-    /// [`NetError::TimedOut`].
+    /// [`NetError::TimedOut`]. A record a rustls session sends while
+    /// [`NetHost::read`] reads waits it too.
     ///
     /// A write timing out has sent an unknown part of its bytes, so its
     /// stream is dropped, its next request failing. `None`, the default,
@@ -312,6 +314,10 @@ impl NetHost {
     /// The socket is put back to blocking with no timeout once read; when
     /// it cannot be, the read is answered as it came, its bytes kept, and
     /// the stream is dropped, its next request failing.
+    ///
+    /// Under rustls, what the session sends while reading (an alert
+    /// refusing a TLS 1.2 renegotiation) waits the write timeout at most,
+    /// a write failing there dropping the stream as [`NetHost::write`] does.
     pub fn read(
         &mut self,
         handle: Handle,
@@ -321,9 +327,10 @@ impl NetHost {
         let i = self.index(handle)?;
         let transport = &mut self.streams[i].transport;
         let timeout = timeout.or(self.read_timeout.map(socket_timeout));
+        let write_timeout = self.write_timeout.map(socket_timeout);
 
         let read = match timeout {
-            None => transport.read(spare),
+            None => transport.read(spare, write_timeout),
             Some(Duration::ZERO) => transport.read_now(spare),
             Some(timeout) => {
                 let timeout = Some(socket_timeout(timeout));
@@ -331,14 +338,16 @@ impl NetHost {
                     .set_read_timeout(timeout)
                     .map_err(NetError::failed)?;
 
-                let read = transport.read(spare);
+                let read = transport.read(spare, write_timeout);
                 let restored = transport.set_read_timeout(None);
                 transport.restored(read, restored)
             }
         };
 
+        let lost = matches!(transport, NetTransport::Broken);
+
         read.map_err(|err| match err.kind() {
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock if timeout.is_some() => {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock if timeout.is_some() || lost => {
                 NetError::TimedOut
             }
             _ => NetError::failed(err),
@@ -594,11 +603,26 @@ fn source_timed_out(err: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 impl NetTransport {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Reads into `buf`; what a rustls session sends while reading waits
+    /// `write_timeout` at most, a write failing there dropping the stream.
+    #[cfg_attr(
+        not(any(feature = "rustls-aws", feature = "rustls-ring")),
+        expect(unused_variables)
+    )]
+    fn read(&mut self, buf: &mut [u8], write_timeout: Option<Duration>) -> io::Result<usize> {
         match self {
             Self::Plain(socket) => socket.read(buf),
             #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
-            Self::Rustls(socket, session) => rustls_read(session, socket, buf),
+            Self::Rustls(socket, session) => match rustls_read(session, socket, buf, write_timeout)
+            {
+                Ok(n) => Ok(n),
+                Err(RustlsReadError::Read(err)) => Err(err),
+                Err(RustlsReadError::Write(err)) => {
+                    debug!("drop stream whose write while reading failed: {err}");
+                    *self = Self::Broken;
+                    Err(err)
+                }
+            },
             #[cfg(feature = "native-tls")]
             Self::NativeTls(session) => session.read(buf),
             Self::Broken => Err(broken()),
@@ -644,7 +668,7 @@ impl NetTransport {
     /// nothing failing with [`io::ErrorKind::WouldBlock`].
     fn read_now(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.set_nonblocking(true)?;
-        let read = self.read(buf);
+        let read = self.read(buf, None);
         let restored = self.set_nonblocking(false);
         self.restored(read, restored)
     }
@@ -717,29 +741,80 @@ impl NetTransport {
     }
 }
 
+/// Why [`rustls_read`] failed: its read, or a write the session made
+/// while reading, after which the stream cannot be trusted.
+#[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+enum RustlsReadError {
+    Read(io::Error),
+    Write(io::Error),
+}
+
 /// Reads plaintext out of `session`, feeding it ciphertext from `socket`
 /// until some comes out. A clean close of the session reads 0.
+///
+/// What the session sends meanwhile (an alert refusing a TLS 1.2
+/// renegotiation; rustls holds a key update back for the next write) is
+/// written under `write_timeout`; with none, a socket not ready keeps it
+/// for the next write instead of failing.
 #[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
 fn rustls_read(
     session: &mut rustls::ClientConnection,
     socket: &mut NetSocket,
     buf: &mut [u8],
-) -> io::Result<usize> {
+    write_timeout: Option<Duration>,
+) -> Result<usize, RustlsReadError> {
     loop {
         match session.reader().read(buf) {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-            read => return read,
+            read => return read.map_err(RustlsReadError::Read),
         }
 
-        if session.read_tls(socket)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        if session.read_tls(socket).map_err(RustlsReadError::Read)? == 0 {
+            let eof = io::ErrorKind::UnexpectedEof.into();
+            return Err(RustlsReadError::Read(eof));
         }
 
-        session.process_new_packets().map_err(io::Error::other)?;
+        session
+            .process_new_packets()
+            .map_err(|err| RustlsReadError::Read(io::Error::other(err)))?;
 
-        while session.wants_write() {
-            session.write_tls(socket)?;
+        if session.wants_write() {
+            rustls_flush(session, socket, write_timeout).map_err(RustlsReadError::Write)?;
         }
+    }
+}
+
+/// Writes what `session` holds for the peer, each socket write waiting
+/// `timeout` at most, the socket losing that timeout after.
+///
+/// With no timeout, a socket not ready (a non-blocking read) leaves the
+/// rest in the session, for the next write to send first.
+#[cfg(any(feature = "rustls-aws", feature = "rustls-ring"))]
+fn rustls_flush(
+    session: &mut rustls::ClientConnection,
+    socket: &mut NetSocket,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    if timeout.is_some() {
+        socket.set_write_timeout(timeout)?;
+    }
+
+    let mut flushed = Ok(());
+
+    while session.wants_write() {
+        match session.write_tls(socket) {
+            Ok(_) => continue,
+            Err(err) if timeout.is_none() && err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) => {
+                flushed = Err(err);
+                break;
+            }
+        }
+    }
+
+    match timeout {
+        Some(_) => flushed.and(socket.set_write_timeout(None)),
+        None => flushed,
     }
 }
 
@@ -838,7 +913,83 @@ mod tests {
         assert!(matches!(transport, NetTransport::Broken));
 
         let mut buf = [0; 8];
-        let err = transport.read(&mut buf).unwrap_err();
+        let err = transport.read(&mut buf, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    /// Under rustls, a record the session sends while reading (here the
+    /// ClientHello of a session the peer answers with a warning alert)
+    /// waits the write timeout at most: a peer reading nothing fails the
+    /// read within it, and the stream is dropped.
+    #[cfg(feature = "rustls-ring")]
+    #[test]
+    fn a_write_made_by_a_tls_read_waits_the_write_timeout_at_most() {
+        use std::{sync::Arc, sync::mpsc, thread, time::Duration};
+
+        use io_free::net::{Handle, NetError, NetProfile};
+        use rustls::{ClientConfig, ClientConnection, RootCertStore};
+
+        use crate::{net::NetHost, net::NetStream, proxy::Proxy, tls::Tls};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let name = "localhost".try_into().unwrap();
+        let session = ClientConnection::new(Arc::new(config), name).unwrap();
+        assert!(session.wants_write());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+
+        socket.set_nonblocking(true).unwrap();
+
+        let mut full_rounds = 0;
+
+        while full_rounds < 5 {
+            let mut wrote = false;
+
+            for size in [64 * 1024, 1] {
+                loop {
+                    match socket.write(&vec![0; size]) {
+                        Ok(_) => wrote = true,
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) => panic!("{err}"),
+                    }
+                }
+            }
+
+            full_rounds = if wrote { 0 } else { full_rounds + 1 };
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        socket.set_nonblocking(false).unwrap();
+        peer.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x5a])
+            .unwrap();
+
+        let mut host = NetHost::new(Tls::default(), Proxy::None);
+        host.set_write_timeout(Some(Duration::from_millis(100)));
+        host.streams.push(NetStream {
+            handle: Handle(0),
+            transport: NetTransport::Rustls(NetSocket::Tcp(socket), Box::new(session)),
+            host: "localhost".into(),
+            profile: NetProfile::default(),
+        });
+
+        let (done, reads) = mpsc::channel();
+
+        thread::spawn(move || {
+            let mut buf = [0u8; 8];
+            let first = host.read(Handle(0), &mut buf, None);
+            let next = host.read(Handle(0), &mut buf, None);
+            let _ = done.send((first, next));
+        });
+
+        let reads = reads.recv_timeout(Duration::from_secs(5));
+        let (first, next) = reads.expect("the read still blocks on its write");
+        assert!(matches!(first, Err(NetError::TimedOut)), "{first:?}");
+        assert!(matches!(next, Err(NetError::Failed(_))), "{next:?}");
+        drop(peer);
     }
 }
