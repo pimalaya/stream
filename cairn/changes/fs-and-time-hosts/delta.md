@@ -9,7 +9,7 @@ The two filesystem requirements go to a new cairn/spec/fs.md (capability `fs`), 
 
 ### Requirement: One answer per filesystem request
 
-Under the `fs` feature, `FsHost` SHALL answer every request of io-free's filesystem group with std::fs, one public method per request and `answer` for the whole group. Each request SHALL open what it needs and close it before answering. A missing path or parent SHALL be answered `FsError::NotFound`, a file standing where a directory is expected (`ENOTDIR`) included, a path taken `AlreadyExists`, a refusal `PermissionDenied`, and any other failure `Failed` with the `io::Error` whole as its source. A write from a file's end that fails SHALL restore the file's length. A file copied onto itself, the two paths leading to one file however spelled, SHALL be refused with `Failed` of kind `InvalidInput`, the file left whole; a copy SHALL give the target the source's permissions. A directory entry's kind SHALL follow a symbolic link, a link to nothing being `Missing` with `link` set; a name that is not valid UTF-8 SHALL be given lossily, a request naming it reaching the file whose name that lossy one is, if any. Outside Unix, a file the host may not write and a directory SHALL be answered synced.
+Under the `fs` feature, `FsHost` SHALL answer every request of io-free's filesystem group with std::fs, one public method per request and `answer` for the whole group. Each request SHALL open what it needs and close it before answering. A missing path or parent SHALL be answered `FsError::NotFound`, a file standing where a directory is expected (`ENOTDIR`) included, a path taken `AlreadyExists`, a refusal `PermissionDenied`, and any other failure `Failed` with the `io::Error` whole as its source. A write from a file's end that fails SHALL restore the file's length. A file copied onto itself, the two paths leading to one file however spelled, SHALL be refused with `Failed` of kind `InvalidInput`, the file left whole; a copy SHALL give the target the source's permissions. A directory entry's kind SHALL follow a symbolic link, a link to nothing being `Missing` with `link` set; an entry renamed or removed between the listing and the reading of its kind SHALL be `Missing` with `link` unset, a symbolic link included (the link followed and the link itself both missing), so a reader tells a dangling link it skips from an entry gone it looks for again; a name that is not valid UTF-8 SHALL be given lossily, a request naming it reaching the file whose name that lossy one is, if any. Outside Unix, a file the host may not write and a directory SHALL be answered synced.
 
 #### Scenario: A file created new over one there
 - GIVEN a file holding `first`
@@ -25,6 +25,11 @@ Under the `fs` feature, `FsHost` SHALL answer every request of io-free's filesys
 - GIVEN a file `f`
 - WHEN a coroutine reads the metadata of `f/cur`
 - THEN it gets `NotFound`
+
+#### Scenario: A link renamed during a listing
+- GIVEN a directory holding a symbolic link to nothing and a symbolic link to a directory
+- WHEN another process renames the second link after the host listed the directory and before it read the link's kind
+- THEN the first entry is `Missing` with `link` set, and the second `Missing` with `link` unset
 
 #### Scenario: A file copied onto itself
 - GIVEN a file holding `hello`

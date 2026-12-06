@@ -679,6 +679,11 @@ impl FsHost {
 
 /// The kind of a directory entry, symbolic links followed, and whether it
 /// is one.
+///
+/// A link leading nowhere is `Missing` and a link; a link renamed or
+/// removed between the listing and the reading of its kind is `Missing`
+/// and no link, as any entry gone by then, so a reader tells a dangling
+/// link from an entry to look for again.
 fn entry_kind(entry: &fs::DirEntry) -> (FsKind, bool) {
     let file_type = match entry.file_type() {
         Ok(file_type) => file_type,
@@ -690,13 +695,15 @@ fn entry_kind(entry: &fs::DirEntry) -> (FsKind, bool) {
         return (kind(file_type), false);
     }
 
-    let kind = match fs::metadata(entry.path()) {
-        Ok(meta) => kind(meta.file_type()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => FsKind::Missing,
-        Err(_) => FsKind::Other,
-    };
+    let path = entry.path();
 
-    (kind, true)
+    match fs::metadata(&path) {
+        Ok(meta) => (kind(meta.file_type()), true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            (FsKind::Missing, fs::symlink_metadata(&path).is_ok())
+        }
+        Err(_) => (FsKind::Other, true),
+    }
 }
 
 #[cfg(unix)]
@@ -754,4 +761,40 @@ fn fs_error(err: io::Error) -> FsError {
 fn fs_held_stale(path: &str) -> FsError {
     let err = format!("{path} no longer leads to the file held open at it");
     FsError::failed(io::Error::new(io::ErrorKind::StaleNetworkFileHandle, err))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use io_free::fs::FsKind;
+    use tempfile::tempdir;
+
+    use super::entry_kind;
+
+    /// A link to nothing is a missing link, while a link renamed between
+    /// the listing and the reading of its kind is a missing entry, not a
+    /// link: io-maildir lists again on the latter, and skips the former.
+    #[test]
+    fn a_link_renamed_after_the_listing_is_no_link() {
+        let dir = tempdir().unwrap();
+        let dangling = dir.path().join("dangling");
+        let renamed = dir.path().join("renamed");
+        symlink(dir.path().join("gone"), &dangling).unwrap();
+        symlink(dir.path(), &renamed).unwrap();
+
+        let mut entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        entries.sort_by_key(fs::DirEntry::file_name);
+
+        fs::rename(&renamed, dir.path().join("elsewhere")).unwrap();
+
+        let listed = entries[1].file_type().unwrap();
+        assert!(listed.is_symlink(), "the listing keeps the entry's type");
+
+        assert_eq!(entry_kind(&entries[0]), (FsKind::Missing, true));
+        assert_eq!(entry_kind(&entries[1]), (FsKind::Missing, false));
+    }
 }
