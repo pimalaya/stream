@@ -86,6 +86,23 @@ fn a_zero_poll_still_sleeps_in_steps() {
     assert!(start.elapsed() >= Duration::from_millis(15));
 }
 
+/// Each step of an interruptible sleep oversleeps a little (about 50 µs
+/// on Linux); a sleep counting its steps down added them up, 2 s in steps
+/// of 1 ms lasting about 2.1 s. One sleeping to a deadline oversleeps
+/// once.
+#[test]
+fn an_interruptible_sleep_keeps_to_its_deadline() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let host = TimeHost::interruptible(flag, Duration::from_millis(1));
+    let start = Instant::now();
+
+    host.sleep(Duration::from_secs(2)).unwrap();
+
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_millis(2050), "{took:?}");
+}
+
 #[test]
 fn a_coroutine_is_answered_by_the_host() {
     let host = TimeHost::new();

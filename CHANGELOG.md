@@ -10,12 +10,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Added the `net` feature and `net::NetHost`, the blocking answers to the io-free network requests (connect, TLS upgrade, read, write, close), so a protocol crate on io-free declares no TLS feature and the application picks the provider here.
+
+  A read asking a zero timeout takes what is already there, the plaintext a TLS session holds first, then the socket read without blocking, and answers `TimedOut` at once otherwise, as io-free asks; it arms no socket timeout, which the kernel would round up to a timer tick. When the socket cannot be put back to blocking after a read, the bytes read still reach the coroutine and the stream is dropped, its next request failing.
+
+  A write of any size goes through under Rustls, the session fed what it takes and its records sent in turn (the first code failed any write over 64 KiB with `WriteZero`).
+
 - Added network settings per profile to `NetHost`: `connect` takes the `NetProfile` io-free's `NetConnect` names, `set_profile` gives a profile its TLS and proxy (`new` sets profile 0), and a STARTTLS upgrade uses the TLS of the profile its stream opened with, so the backends of one application each connect with the settings of their own configuration.
+- Added `NetHost::set_connect_timeout` and `NetHost::set_write_timeout`, host-wide, both off by default. The connect timeout bounds each socket operation of opening a stream: the TCP connect to each resolved address, the connect and handshake of a proxy, and the TLS handshake of a TLS endpoint or of `tls_upgrade`, Rustls and Native TLS alike. The write timeout bounds each socket write of `write`. A timeout passing answers `NetError::TimedOut`, so a server that accepts and never answers the ClientHello, or a peer that stops reading, no longer blocks a client for ever.
+
+  The socket loses these timeouts once the stream is open or written; when it cannot, the answer stands and the stream is dropped, its next request failing. A write timing out has sent an unknown part of its bytes, so its stream is dropped too. Name resolution and Unix-domain connects stay unbounded.
+
+- Added `NetHost::set_read_timeout`, host-wide, off by default: the deadline of a read asking no timeout, through `read` or `answer`, answering `NetError::TimedOut` once it passes. The family's protocol coroutines read with no timeout and leave the deadline to their host, so a host sets it once instead of rewriting each read. A read asking its own timeout keeps it, and a zero one still reads without blocking.
+- Added `NetHost::answer`, answering one request of io-free's network group with the method matching it and forgetting a stream's read buffer when it closes, so a vocabulary embedding the group as `Net(group io_free::net_group)` answers it in one arm.
+- Added the `process` feature and `process::ProcessHost`, the blocking answer to io-free's `ProcessExec` (a secret command, a sendmail): `exec` runs a program to its end and gives its exit code, standard output and standard error. A program given input reads it from a pipe; one given none reads the terminal when `terminal` is set and there is one, else nothing. A program failing to start is reported with no exit code and the reason on its standard error.
+
 - Added the `fs` feature and `fs::FsHost`, the blocking answers to io-free's filesystem requests over std::fs, one method per request and `answer` for the whole group, so io-maildir, io-vdir and io-mbox share one driver.
 
-  `FsHost::hold` keeps a file open and routes every request on its path through that descriptor until `FsHost::release`, so a classic POSIX fcntl lock taken on it is not released by a request opening and closing the file.
+  `FsHost::hold` keeps a file open and routes through that descriptor every read, write, truncation, sync and copy on a path leading to the file, however spelled, until `FsHost::release`, so a classic POSIX fcntl lock taken on it is not released by a request opening and closing the file; `FsHost::path_meta` still reads the path itself. A held file is known by its identity (device and inode on Unix, volume and file index elsewhere, through `same-file`), so a path the file left, renamed or removed, answers what is there now. A file standing where a directory is expected answers `NotFound`, and a file copied onto itself is refused instead of emptied.
 
-- Added the `time` feature and `time::TimeHost`, the answers to io-free's `TimeNow` (a monotonic clock from the host's creation) and `TimeSleep`, interruptible from another thread through a shared flag (`TimeHost::interruptible`), with `answer_now` and `answer_sleep`.
+- Added the `time` feature and `time::TimeHost`, the answers to io-free's `TimeNow` (a monotonic clock from the host's creation) and `TimeSleep`, interruptible from another thread through a shared flag (`TimeHost::interruptible`), with `answer_now` and `answer_sleep`; an interruptible sleep runs to a deadline, so its steps never add up their oversleep.
+
+### Fixed
+
+- Fixed `proxy::Proxy::from_url` errors printing the whole proxy URL, password included, which the default proxy logged at debug for a malformed `all_proxy` or `https_proxy`. An error now shows the scheme, host and port of the URL only, and nothing of a URL that fails to parse.
 
 ## [0.4.1] - 2026-11-21
 

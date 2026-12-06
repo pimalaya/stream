@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["rustls-ring"]
 std = ["dep:uds_windows", "dep:io-proxy"]
-fs = ["dep:io-free"]
+fs = ["dep:io-free", "dep:same-file"]
 native-tls = ["std", "dep:native-tls"]
 net = ["std", "dep:io-free", "native-tls?/alpn"]
 process = ["std", "dep:io-free"]
@@ -58,6 +58,9 @@ rustls = { version = "0.23.46", default-features = false, features = ["logging",
 rustls-platform-verifier = { version = "0.7", default-features = false, optional = true }
 secrecy = { version = "0.10", default-features = false }
 url = { version = "2.2", default-features = false }
+
+[target.'cfg(not(unix))'.dependencies]
+same-file = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 uds_windows = { version = "1", optional = true }

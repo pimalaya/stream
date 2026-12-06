@@ -24,11 +24,14 @@
 //! (kind, proxy endpoint, source). Credentials never reach the logs.
 
 use std::{
-    env,
-    net::{Ipv6Addr, TcpStream},
+    env, io,
+    net::{Ipv6Addr, TcpStream, ToSocketAddrs},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "net")]
+use io_proxy::client::ProxyClientError;
 use io_proxy::{
     client::{connect_http, connect_socks5},
     http::connect::HttpCredentials,
@@ -89,12 +92,15 @@ impl Proxy {
     ///
     /// `socks5`, `socks5h` and `socks` map to [`Self::Socks5`]; `http`
     /// and `https` map to [`Self::Http`] (`CONNECT` tunnelling).
+    ///
+    /// An error shows the scheme, host and port of the URL only, never
+    /// its userinfo, path or query, which may hold credentials.
     pub fn from_url(raw: &str) -> Result<Self> {
-        let url = Url::parse(raw).with_context(|| format!("parse proxy url {raw}"))?;
+        let url = Url::parse(raw).context("parse proxy url")?;
 
         let host = url
             .host_str()
-            .with_context(|| format!("proxy url {raw} has no host"))?
+            .with_context(|| format!("proxy url {} has no host", url_location(&url)))?
             .to_string();
 
         let auth = match url.username() {
@@ -114,7 +120,10 @@ impl Proxy {
                 let port = url.port().unwrap_or(8080);
                 Ok(Self::Http { host, port, auth })
             }
-            other => bail!("unsupported proxy scheme `{other}` in {raw}"),
+            other => bail!(
+                "unsupported proxy scheme `{other}` in {}",
+                url_location(&url)
+            ),
         }
     }
 
@@ -128,6 +137,23 @@ impl Proxy {
     ///
     /// An IPv6 literal is taken with or without its URL brackets.
     pub fn connect(&self, host: &str, port: u16) -> Result<TcpStream> {
+        self.connect_within(host, port, None)
+    }
+
+    /// Opens a plain [`TcpStream`] as [`Self::connect`] does, each socket
+    /// operation waiting `timeout` at most: the connect to each address
+    /// `host` (or the proxy's host) resolves to, then the reads and
+    /// writes of the proxy's handshake.
+    ///
+    /// The name resolution waits for ever whatever `timeout`. A proxied
+    /// stream keeps `timeout` as its read and write timeouts, for the
+    /// caller to remove once its own handshake is done.
+    pub(crate) fn connect_within(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Option<Duration>,
+    ) -> Result<TcpStream> {
         let literal = host
             .strip_prefix('[')
             .and_then(|host| host.strip_suffix(']'));
@@ -145,7 +171,7 @@ impl Proxy {
         match &proxy {
             Self::None => {
                 debug!("connect {host}:{port} directly (source: {source})");
-                Ok(TcpStream::connect((host, port))
+                Ok(tcp_connect(host, port, timeout)
                     .with_context(|| format!("connect {host}:{port}"))?)
             }
             Self::Socks5 {
@@ -154,8 +180,9 @@ impl Proxy {
                 auth,
             } => {
                 debug!("connect {host}:{port} via socks5 proxy {phost}:{pport} (source: {source})");
-                let mut tcp = TcpStream::connect((phost.as_str(), *pport))
+                let mut tcp = tcp_connect(phost, *pport, timeout)
                     .with_context(|| format!("connect socks5 proxy {phost}:{pport}"))?;
+                tcp_bound(&tcp, timeout)?;
                 let target = Socks5Address::new(host, port)?;
                 let credentials = match auth {
                     Some(auth) => Some(Socks5Credentials::new(&auth.user, auth.pass.clone())?),
@@ -171,8 +198,9 @@ impl Proxy {
                 auth,
             } => {
                 debug!("connect {host}:{port} via http proxy {phost}:{pport} (source: {source})");
-                let mut tcp = TcpStream::connect((phost.as_str(), *pport))
+                let mut tcp = tcp_connect(phost, *pport, timeout)
                     .with_context(|| format!("connect http proxy {phost}:{pport}"))?;
+                tcp_bound(&tcp, timeout)?;
                 let credentials = auth
                     .as_ref()
                     .map(|auth| HttpCredentials::new(&auth.user, auth.pass.clone()));
@@ -192,8 +220,15 @@ impl Proxy {
             return (Self::None, "no_proxy");
         }
 
-        for (var, label) in [("all_proxy", "all_proxy"), ("https_proxy", "https_proxy")] {
-            let Some(raw) = Self::env_var(var) else {
+        Self::from_vars(Self::env_var)
+    }
+
+    /// Resolves the proxy the first valid of `all_proxy` and
+    /// `https_proxy` names, `var` reading each variable, returning it
+    /// with a label naming its source (for logs).
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> (Self, &'static str) {
+        for (name, label) in [("all_proxy", "all_proxy"), ("https_proxy", "https_proxy")] {
+            let Some(raw) = var(name) else {
                 continue;
             };
             match Self::from_url(&raw) {
@@ -256,16 +291,86 @@ impl Proxy {
     }
 }
 
+/// The scheme, host and port of `url`, all an error or a log shows of
+/// a proxy URL: its userinfo, path and query may hold credentials.
+fn url_location(url: &Url) -> String {
+    let scheme = url.scheme();
+
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{scheme}://{host}:{port}"),
+        (Some(host), None) => format!("{scheme}://{host}"),
+        (None, _) => format!("{scheme}:"),
+    }
+}
+
+/// Connects to `host:port`, trying each address it resolves to for
+/// `timeout` at most, the last failure answering when none connects.
+fn tcp_connect(host: &str, port: u16, timeout: Option<Duration>) -> io::Result<TcpStream> {
+    let Some(timeout) = timeout else {
+        return TcpStream::connect((host, port));
+    };
+
+    let mut last = None;
+
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => return Ok(tcp),
+            Err(err) => last = Some(err),
+        }
+    }
+
+    Err(last.unwrap_or_else(|| {
+        let err = "Could not resolve to any address";
+        io::Error::new(io::ErrorKind::InvalidInput, err)
+    }))
+}
+
+/// Bounds each read and write of `tcp` to `timeout`, when given.
+fn tcp_bound(tcp: &TcpStream, timeout: Option<Duration>) -> Result<()> {
+    if timeout.is_some() {
+        tcp.set_read_timeout(timeout)?;
+        tcp.set_write_timeout(timeout)?;
+    }
+
+    Ok(())
+}
+
+/// Whether `err` comes from a socket operation whose timeout passed: a
+/// timeout reads as [`io::ErrorKind::TimedOut`] or, on Unix,
+/// [`io::ErrorKind::WouldBlock`].
+#[cfg(feature = "net")]
+pub(crate) fn timed_out(err: &anyhow::Error) -> bool {
+    let timeout = |err: &io::Error| {
+        matches!(
+            err.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        )
+    };
+
+    err.chain().any(|err| {
+        if let Some(err) = err.downcast_ref::<io::Error>() {
+            return timeout(err);
+        }
+
+        matches!(
+            err.downcast_ref::<ProxyClientError>(),
+            Some(ProxyClientError::Io(err)) if timeout(err)
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         io::{ErrorKind, Read, Write},
         net::{Shutdown, TcpListener},
+        sync::Mutex,
         thread::{self, JoinHandle},
         time::Duration,
     };
 
     use io_proxy::client::ProxyClientError;
+    use log::{LevelFilter, Log, Metadata, Record};
     use secrecy::ExposeSecret;
 
     use super::*;
@@ -301,6 +406,68 @@ mod tests {
     #[test]
     fn from_url_rejects_unknown_scheme() {
         assert!(Proxy::from_url("ftp://proxy.corp:21").is_err());
+    }
+
+    #[test]
+    fn from_url_errors_show_scheme_host_and_port_only() {
+        let err = Proxy::from_url("htp://alice:hunter2@proxy.corp:3128/p?k=v").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "unsupported proxy scheme `htp` in htp://proxy.corp:3128"
+        );
+
+        let err = Proxy::from_url("socks5:alice:hunter2@proxy.corp").unwrap_err();
+        assert_eq!(format!("{err:#}"), "proxy url socks5: has no host");
+
+        let err = Proxy::from_url("http://alice:hunter2@proxy.corp:99999").unwrap_err();
+        assert!(!format!("{err:#}").contains("hunter2"), "got {err:#}");
+    }
+
+    /// Debug records of this module, kept for the test reading them.
+    static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// A logger keeping every record of this module in [`RECORDS`].
+    struct RecordsLog;
+
+    impl Log for RecordsLog {
+        fn enabled(&self, _: &Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &Record) {
+            if record.target() == module_path!().trim_end_matches("::tests") {
+                RECORDS.lock().unwrap().push(record.args().to_string());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn from_vars_logs_a_malformed_variable_without_its_password() {
+        static LOGGER: RecordsLog = RecordsLog;
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+
+        let var = |name: &str| match name {
+            "all_proxy" => Some(String::from("htp://alice:hunter2@proxy.corp:3128")),
+            _ => None,
+        };
+        let (proxy, source) = Proxy::from_vars(var);
+
+        assert!(matches!(proxy, Proxy::None), "got {proxy:?}");
+        assert_eq!(source, "direct");
+
+        let records = RECORDS.lock().unwrap();
+        let record = records
+            .iter()
+            .find(|record| record.contains("all_proxy"))
+            .expect("a record for all_proxy");
+        assert_eq!(
+            record,
+            "ignoring invalid all_proxy: unsupported proxy scheme `htp` in htp://proxy.corp:3128"
+        );
+        assert!(!records.iter().any(|record| record.contains("hunter2")));
     }
 
     #[test]

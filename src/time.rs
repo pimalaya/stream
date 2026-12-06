@@ -74,9 +74,11 @@ impl TimeHost {
     /// Sleeps `duration`, unless the interruption flag is raised before or
     /// during it.
     ///
-    /// Any duration is taken, [`Duration::MAX`] included: an interruptible
-    /// sleep counts its steps down, and a plain one hands the whole
-    /// duration to [`thread::sleep`].
+    /// Any duration is taken, [`Duration::MAX`] included: a plain sleep
+    /// hands the whole duration to [`thread::sleep`]; an interruptible one
+    /// sleeps in steps to a deadline on the monotonic clock, so the little
+    /// each step oversleeps never adds up, and counts its steps down
+    /// instead when the deadline is past what the clock holds.
     pub fn sleep(&self, duration: Duration) -> Result<(), TimeInterrupted> {
         trace!("sleep {duration:?}");
 
@@ -85,6 +87,7 @@ impl TimeHost {
             return Ok(());
         };
 
+        let deadline = Instant::now().checked_add(duration);
         let mut left = duration;
 
         loop {
@@ -93,13 +96,20 @@ impl TimeHost {
                 return Err(TimeInterrupted);
             }
 
+            if let Some(deadline) = deadline {
+                left = deadline.saturating_duration_since(Instant::now());
+            }
+
             if left.is_zero() {
                 return Ok(());
             }
 
             let step = left.min(*poll);
             thread::sleep(step);
-            left -= step;
+
+            if deadline.is_none() {
+                left -= step;
+            }
         }
     }
 

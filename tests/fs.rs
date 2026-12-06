@@ -287,20 +287,17 @@ fn a_path_refused_is_permission_denied() {
 #[test]
 fn a_failure_keeps_the_io_error_whole() {
     let dir = tempdir().unwrap();
-    let file = at(dir.path(), "file");
     let host = FsHost::new();
-    fs::write(&file, b"x").unwrap();
 
-    let err = host.dir_read(&file).unwrap_err();
+    let err = host.file_read(&root(dir.path())).unwrap_err();
     assert!(matches!(err, FsError::Failed(_)));
 
     let source = err.source().unwrap().downcast_ref::<io::Error>().unwrap();
-    assert_eq!(source.kind(), io::ErrorKind::NotADirectory);
+    assert_eq!(source.kind(), io::ErrorKind::IsADirectory);
 }
 
-/// The file renamed behind the host's back is still the held one: every
-/// request on the held path goes through its descriptor, which a lock
-/// taken on it relies on.
+/// A held file renamed behind the host's back is reached by its new path,
+/// through its descriptor; the path it left is missing.
 #[test]
 fn a_held_file_answers_every_request_on_its_path() {
     let dir = tempdir().unwrap();
@@ -314,31 +311,38 @@ fn a_held_file_answers_every_request_on_its_path() {
     host.hold(&path).unwrap();
     fs::rename(&path, &moved).unwrap();
 
-    assert_eq!(host.file_read(&path).unwrap(), b"held");
+    assert!(matches!(host.file_read(&path), Err(FsError::NotFound)));
+    assert!(matches!(host.path_meta(&path), Err(FsError::NotFound)));
+
+    assert_eq!(host.file_read(&moved).unwrap(), b"held");
     assert_eq!(
-        host.file_read_range(&read_range(&path, 1, 2)).unwrap(),
+        host.file_read_range(&read_range(&moved, 1, 2)).unwrap(),
         b"el"
     );
-    host.file_write_range(&write_range(&path, 4, b"!")).unwrap();
-    assert_eq!(host.path_meta(&path).unwrap().len, 5);
-    host.file_sync(&path).unwrap();
+    host.file_write_range(&write_range(&moved, 4, b"!"))
+        .unwrap();
+    assert_eq!(host.path_meta(&moved).unwrap().len, 5);
+    host.file_sync(&moved).unwrap();
 
-    let err = host.file_write(&write(&path, b"x", FsFileWriteMode::CreateNew));
+    let err = host.file_write(&write(&moved, b"x", FsFileWriteMode::CreateNew));
     assert!(matches!(err, Err(FsError::AlreadyExists)));
 
-    host.file_write(&write(&path, b"whole", FsFileWriteMode::Truncate))
+    host.file_write(&write(&moved, b"whole", FsFileWriteMode::Truncate))
         .unwrap();
     assert_eq!(fs::read(&moved).unwrap(), b"whole");
 
     let copy = at(dir.path(), "copy");
-    assert_eq!(host.file_copy(&path, &copy).unwrap(), 5);
+    assert_eq!(host.file_copy(&moved, &copy).unwrap(), 5);
     assert_eq!(fs::read(&copy).unwrap(), b"whole");
 
-    assert!(host.release(&path));
+    assert!(host.release(&path), "released by the path it was held at");
     assert!(!host.release(&path));
-    assert!(matches!(host.file_read(&path), Err(FsError::NotFound)));
+    assert!(!host.release(&moved));
+    assert_eq!(host.file_read(&moved).unwrap(), b"whole");
 }
 
+/// A held file renamed by the host is reached by its new path; removed, or
+/// replaced by another file renamed over it, it is forgotten.
 #[test]
 fn a_held_file_follows_its_rename_and_goes_with_its_removal() {
     let dir = tempdir().unwrap();
@@ -352,13 +356,288 @@ fn a_held_file_follows_its_rename_and_goes_with_its_removal() {
 
     fs::write(&a, b"new").unwrap();
     assert_eq!(host.file_read(&a).unwrap(), b"new");
-
-    fs::rename(&b, at(dir.path(), "c")).unwrap();
     assert_eq!(host.file_read(&b).unwrap(), b"one");
 
     host.file_remove(&a).unwrap();
+    host.file_remove(&b).unwrap();
+    assert!(!host.release(&b));
     assert!(!host.release(&a));
-    assert!(host.release(&b));
+
+    fs::write(&a, b"held").unwrap();
+    fs::write(&b, b"over").unwrap();
+    host.hold(&a).unwrap();
+    host.path_rename(&b, &a).unwrap();
+    assert_eq!(host.file_read(&a).unwrap(), b"over");
+    assert!(!host.release(&a), "the file renamed over was forgotten");
+}
+
+/// Every spelling of a held file's path reaches its descriptor: the file
+/// made unreadable by its path is still read and written through it, which
+/// proves no other descriptor was opened (and closed, dropping a classic
+/// POSIX lock).
+#[cfg(unix)]
+#[test]
+fn a_held_file_answers_every_spelling_of_its_path() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempdir().unwrap();
+    let root = root(dir.path());
+    let path = at(dir.path(), "mbox");
+    let mut host = FsHost::new();
+
+    fs::write(&path, b"held").unwrap();
+    symlink(&root, at(dir.path(), "link")).unwrap();
+    host.hold(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let canonical = host.path_canonicalize(&path).unwrap();
+    let spellings = [
+        path.clone(),
+        format!("{root}/./mbox"),
+        format!("{root}//mbox"),
+        format!("{root}/link/mbox"),
+        canonical,
+    ];
+
+    for spelling in &spellings {
+        assert_eq!(host.file_read(spelling).unwrap(), b"held", "{spelling}");
+        let range = host.file_read_range(&read_range(spelling, 1, 2));
+        assert_eq!(range.unwrap(), b"el", "{spelling}");
+        host.file_sync(spelling).unwrap();
+    }
+
+    host.file_write_range(&write_range(&spellings[1], 4, b"!"))
+        .unwrap();
+    assert_eq!(host.path_meta(&spellings[2]).unwrap().len, 5);
+    assert!(host.hold(&spellings[3]).is_ok());
+
+    assert!(host.release(&spellings[4]));
+    let read = host.file_read(&path);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(read, Err(FsError::PermissionDenied)), "{read:?}");
+    assert_eq!(fs::read(&path).unwrap(), b"held!");
+}
+
+/// A removal that fails leaves the file in place, and held.
+#[cfg(unix)]
+#[test]
+fn a_failed_removal_keeps_the_file_held() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let path = at(&sub, "mbox");
+    fs::write(&path, b"held").unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&path).unwrap();
+
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = host.file_remove(&path);
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(
+        matches!(removed, Err(FsError::PermissionDenied)),
+        "{removed:?}"
+    );
+    assert!(fs::metadata(&path).is_ok());
+    assert!(host.release(&path), "the file must still be held");
+}
+
+/// A recursive removal that fails leaves the file in place, and held.
+#[cfg(unix)]
+#[test]
+fn a_failed_recursive_removal_keeps_the_file_held() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let path = at(&sub, "mbox");
+    fs::write(&path, b"held").unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&path).unwrap();
+
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = host.dir_remove(&remove_dir(&root(&sub), true));
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(removed.is_err(), "{removed:?}");
+    assert!(fs::metadata(&path).is_ok());
+    assert!(host.release(&path), "the file must still be held");
+}
+
+#[test]
+fn a_rename_onto_itself_keeps_the_file_held() {
+    let dir = tempdir().unwrap();
+    let path = at(dir.path(), "mbox");
+    fs::write(&path, b"held").unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&path).unwrap();
+    host.path_rename(&path, &path).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), b"held");
+    assert!(host.release(&path), "the file must still be held");
+}
+
+/// A held file removed by another process frees its path: the path is
+/// missing, and a file created there is a new one, not the removed file.
+#[test]
+fn a_held_file_removed_outside_frees_its_path() {
+    let dir = tempdir().unwrap();
+    let path = at(dir.path(), "mbox");
+    fs::write(&path, b"held").unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+
+    assert!(matches!(host.path_meta(&path), Err(FsError::NotFound)));
+    assert!(matches!(host.file_read(&path), Err(FsError::NotFound)));
+
+    host.file_write(&write(&path, b"new", FsFileWriteMode::Create))
+        .unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    assert_eq!(host.path_meta(&path).unwrap().len, 3);
+
+    assert!(host.release(&path), "released by the path it was held at");
+}
+
+/// A held file under a directory the host renames is found under the new
+/// path only.
+#[test]
+fn a_held_file_follows_its_parent_renamed() {
+    let dir = tempdir().unwrap();
+    let d = at(dir.path(), "d");
+    let e = at(dir.path(), "e");
+    fs::create_dir(&d).unwrap();
+    fs::write(format!("{d}/m"), b"held").unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&format!("{d}/m")).unwrap();
+    host.path_rename(&d, &e).unwrap();
+
+    let meta = host.path_meta(&format!("{d}/m"));
+    assert!(matches!(meta, Err(FsError::NotFound)), "old path: {meta:?}");
+    assert!(matches!(
+        host.file_read(&format!("{d}/m")),
+        Err(FsError::NotFound)
+    ));
+    assert_eq!(host.file_read(&format!("{e}/m")).unwrap(), b"held");
+    assert!(host.release(&format!("{e}/m")));
+}
+
+/// A directory removed recursively by another spelling of its path takes
+/// the file held inside with it.
+#[test]
+fn a_held_file_goes_with_its_parent_removed_by_another_spelling() {
+    let dir = tempdir().unwrap();
+    let d = at(dir.path(), "d");
+    fs::create_dir(&d).unwrap();
+    let held = format!("{d}/m");
+    fs::write(&held, b"held").unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&held).unwrap();
+
+    let spelling = format!("{}//d", root(dir.path()));
+    host.dir_remove(&remove_dir(&spelling, true)).unwrap();
+
+    let meta = host.path_meta(&held);
+    assert!(matches!(meta, Err(FsError::NotFound)), "{meta:?}");
+    assert!(!host.release(&held), "the removal forgot the held file");
+}
+
+/// A file standing where a parent directory is expected is a missing
+/// path, as io-free's `NotFound` says ("a missing path or parent").
+#[test]
+fn a_file_as_parent_is_not_found() {
+    let dir = tempdir().unwrap();
+    let file = at(dir.path(), "f");
+    fs::write(&file, b"x").unwrap();
+    let host = FsHost::new();
+
+    let meta = host.path_meta(&format!("{file}/cur"));
+    assert!(matches!(meta, Err(FsError::NotFound)), "{meta:?}");
+
+    let read = host.dir_read(&format!("{file}/cur"));
+    assert!(matches!(read, Err(FsError::NotFound)), "{read:?}");
+
+    let written = host.file_write(&write(&format!("{file}/x"), b"x", FsFileWriteMode::Create));
+    assert!(matches!(written, Err(FsError::NotFound)), "{written:?}");
+}
+
+/// A file copied onto itself, by any spelling, is refused and left whole.
+#[test]
+fn a_file_copied_onto_itself_is_refused() {
+    let dir = tempdir().unwrap();
+    let file = at(dir.path(), "a");
+    let spelling = format!("{}/./a", root(dir.path()));
+    fs::write(&file, b"hello").unwrap();
+    let mut host = FsHost::new();
+
+    let refused = |copied: Result<u64, FsError>| {
+        let Err(FsError::Failed(err)) = copied else {
+            panic!("expected a refusal, got {copied:?}");
+        };
+        let err = err.downcast_ref::<io::Error>().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    };
+
+    refused(host.file_copy(&file, &file));
+    refused(host.file_copy(&file, &spelling));
+    assert_eq!(fs::read(&file).unwrap(), b"hello");
+
+    host.hold(&file).unwrap();
+    refused(host.file_copy(&spelling, &file));
+    assert_eq!(fs::read(&file).unwrap(), b"hello");
+}
+
+/// A copy onto a held file gives it the source's permissions, as a copy
+/// onto any other file does.
+#[cfg(unix)]
+#[test]
+fn a_copy_onto_a_held_file_takes_the_source_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let from = at(dir.path(), "from");
+    let to = at(dir.path(), "to");
+    fs::write(&from, b"hello").unwrap();
+    fs::write(&to, b"old content").unwrap();
+    fs::set_permissions(&from, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&to).unwrap();
+    assert_eq!(host.file_copy(&from, &to).unwrap(), 5);
+
+    assert_eq!(fs::read(&to).unwrap(), b"hello");
+    let mode = fs::metadata(&to).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+}
+
+/// A name that is not valid UTF-8 is listed lossily, and a request naming
+/// that lossy name reaches the file which has it, if any.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lossy_name_may_name_another_file() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join(OsStr::from_bytes(b"a\xff")), b"bytes").unwrap();
+    fs::write(dir.path().join("a\u{fffd}"), b"other").unwrap();
+    let host = FsHost::new();
+
+    let entries = host.dir_read(&root(dir.path())).unwrap();
+    let names: Vec<_> = entries.iter().map(|entry| entry.name.clone()).collect();
+    assert_eq!(names, ["a\u{fffd}", "a\u{fffd}"]);
+
+    let read = host.file_read(&at(dir.path(), &names[0]));
+    assert_eq!(read.unwrap(), b"other");
 }
 
 async fn session(io: Io<App>, dir: String) -> Result<(Vec<u8>, u64, Vec<FsDirEntry>), FsError> {

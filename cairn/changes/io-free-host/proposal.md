@@ -26,6 +26,10 @@ Every application would otherwise write the same answers: TCP through the proxy,
 
 None move by this change alone. io-smtp on io-free and himalaya are the first to bind `NetHost`, validated through local path patches on 2026-12-04. The other io-* crates move when they reach io-free.
 
+## Why its siblings stay active
+
+This change and the ones built on it on the `coroutine-v2` branch (net-profiles, zero-timeout-read, proxy-url-redaction, connect-and-write-deadlines, one-answer-per-group, fs-and-time-hosts) stay active on purpose: the branch is the family migration's working line, its crates taking each other by git pins, and its `NetHost`, `FsHost`, `TimeHost` and `ProcessHost` keep moving while the ports land. They fold together, into cairn/spec and one log entry each, when the branch lands on master; folding one by one would rewrite the same spec files several times for a surface still in review.
+
 ## Open
 
 - No async twin yet. A tokio host would share the Rustls session code once `rustls_read` and the write path work on buffers instead of the socket.
