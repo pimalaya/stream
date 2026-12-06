@@ -212,9 +212,53 @@ fn a_silent_peer_times_the_read_out() {
     let (_peer, _) = listener.accept().unwrap();
 
     let mut buf = [0u8; 8];
-    let read = host.read(handle, &mut buf, Some(Duration::from_millis(50)));
+    let timeout = Duration::from_millis(50);
+    let start = Instant::now();
+    let read = host.read(handle, &mut buf, Some(timeout));
+    let elapsed = start.elapsed();
 
     assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
+    assert!(elapsed >= timeout, "answered after {elapsed:?}");
+    assert!(elapsed < NET_DEADLINE_BOUND, "answered after {elapsed:?}");
+}
+
+#[test]
+fn two_reads_asking_different_timeouts_each_honour_their_own() {
+    let mut host = NetHost::new(Tls::default(), Proxy::None);
+    let (handle, _peer) = plain_pair(&mut host);
+
+    let short = Duration::from_millis(50);
+    let long = Duration::from_millis(400);
+    let mut waited = Vec::new();
+
+    for timeout in [short, long, short] {
+        let start = Instant::now();
+        let read = host.read(handle, &mut [0u8; 8], Some(timeout));
+        assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
+        waited.push(start.elapsed());
+    }
+
+    assert!(waited[0] >= short, "{waited:?}");
+    assert!(waited[1] >= long, "{waited:?}");
+    assert!(waited[2] >= short && waited[2] < long, "{waited:?}");
+}
+
+#[test]
+fn a_read_asking_none_after_one_asking_a_timeout_waits_for_late_bytes() {
+    let mut host = NetHost::new(Tls::default(), Proxy::None);
+    let (handle, mut peer) = plain_pair(&mut host);
+
+    let read = host.read(handle, &mut [0u8; 8], Some(Duration::from_millis(50)));
+    assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
+
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        peer.write_all(b"late\r\n").unwrap();
+        peer
+    });
+
+    assert_eq!(read_line(&mut host, handle), "late\r\n");
+    drop(writer.join().unwrap());
 }
 
 #[test]

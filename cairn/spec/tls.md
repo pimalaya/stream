@@ -46,3 +46,14 @@ Both backends SHALL present it. Under native-tls the key SHALL be PKCS#8; under 
 - GIVEN a server that refuses any handshake without a client certificate its CA signed
 - WHEN the session is opened with such a certificate and its key
 - THEN the handshake completes, where without them the server refuses it
+
+### Requirement: One rustls configuration per profile
+
+Under rustls, `NetHost` SHALL build the client configuration of a profile (crypto provider, trust, client certificate) at its first handshake offering a given ALPN list, and SHALL share it with the next handshakes of that profile offering the same list, so the TLS sessions it remembers are resumed between the connections of one host and the platform verifier is built once. `NetHost::set_profile` SHALL drop the configurations of the profile it sets: a server or client certificate file changed on disk is read again only after it. A configuration failing to build is not kept, the next handshake building it again.
+
+Under native-tls the connector is built, and the files read, at each handshake, as `Stream` does under both providers.
+
+#### Scenario: Two handshakes of one profile
+- GIVEN a host and one of its profiles
+- WHEN two handshakes of that profile offer the same ALPN list
+- THEN both run on the same configuration, where a third offering another list, or one following `set_profile`, runs on its own
