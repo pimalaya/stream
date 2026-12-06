@@ -6,7 +6,7 @@ status: current
 
 # Connect
 
-Opening the one `Read + Write` handle every io- protocol crate is handed: a TCP socket, a Unix-domain socket, or a TLS session over TCP. `Stream` is that handle, and the variant it wraps is invisible to the caller above it.
+Opening a blocking `Read + Write` handle a client runs a protocol over: a TCP socket, a Unix-domain socket, or a TLS session over TCP. `Stream` is that handle, and the variant it wraps is invisible to the caller above it. A protocol crate on io-free opens no stream itself: its application answers its network requests with `NetHost` (see net).
 
 ### Requirement: The three transports
 
@@ -32,9 +32,11 @@ The upgrade SHALL be refused on a Unix-domain stream and on a stream already wra
 
 ### Requirement: One connect path
 
-Opening a stream SHALL have exactly one form: a `connect_*` method per transport, taking that transport's options. No builder, and no second entry point wrapping the first.
+Opening a `Stream` SHALL have exactly one form: a `connect_*` method per transport, taking that transport's options. No builder, and no second entry point wrapping the first.
 
 Every path SHALL end in the same private constructor, the one place that builds the handle and arms the socket read deadline its retry strategy implies.
+
+`NetHost::connect` (see net) opens streams of its own, not a `Stream`: it shares the proxy connect and the TLS configuration with these methods, never their constructor.
 
 ### Requirement: Options per transport
 

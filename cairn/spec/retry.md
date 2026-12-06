@@ -6,7 +6,7 @@ status: current
 
 # Retry
 
-What a stream does when a read or a write reports it is not ready. A blocking socket is not supposed to report `EAGAIN`, yet callers do see one surface mid-exchange, macOS especially and the more readily the longer the exchange runs, and any socket carrying a read deadline reports its expiry the same way. Neither says the session is over.
+What a stream does when a read or a write reports it is not ready. A blocking socket is not supposed to report `EAGAIN`, yet callers do see one surface mid-exchange, macOS especially and the more readily the longer the exchange runs, and any socket carrying a read deadline reports its expiry the same way. Neither says the session is over. The strategy is `Stream`'s: the streams of `NetHost` (see net) carry none, their deadlines being the host's timeouts.
 
 ### Requirement: The strategy is the only choice
 

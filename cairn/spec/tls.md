@@ -32,9 +32,9 @@ A consumer MAY name one extra certificate to trust in the server, as a PEM path 
 
 ### Requirement: ALPN
 
-ALPN identifiers SHALL be offered during a rustls handshake when the consumer lists any, and an empty list SHALL skip ALPN negotiation.
+`Stream` SHALL offer the ALPN identifiers of the rustls options during a rustls handshake when the consumer lists any, and an empty list SHALL skip ALPN negotiation. Under native-tls, `Stream` offers none.
 
-They live on the rustls options rather than beside the provider choice because native-tls exposes no ALPN switch, so the field would promise something one backend cannot keep. Protocol crates ship their own default identifiers for a config layer to copy in.
+`NetHost` SHALL NOT read that list: each of its handshakes offers the identifiers its request names, under rustls and native-tls alike (see net), the `net` feature turning on the ALPN support of native-tls. Protocol crates ship their own default identifiers.
 
 ### Requirement: Client certificate
 
