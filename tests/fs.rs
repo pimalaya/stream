@@ -65,6 +65,18 @@ fn remove_dir(path: &str, recursive: bool) -> FsDirRemoveParams {
     }
 }
 
+/// Whether `result` is the failure of a request on the path a file was held
+/// at, which no longer leads to it.
+fn stale<T>(result: &Result<T, FsError>) -> bool {
+    let Err(FsError::Failed(err)) = result else {
+        return false;
+    };
+
+    let err: &(dyn Error + 'static) = &**err;
+    let kind = err.downcast_ref::<io::Error>().map(io::Error::kind);
+    kind == Some(io::ErrorKind::StaleNetworkFileHandle)
+}
+
 #[test]
 fn a_file_is_written_whole_as_its_mode_says() {
     let dir = tempdir().unwrap();
@@ -297,7 +309,7 @@ fn a_failure_keeps_the_io_error_whole() {
 }
 
 /// A held file renamed behind the host's back is reached by its new path,
-/// through its descriptor; the path it left is missing.
+/// through its descriptor; the path it was held at, missing now, is stale.
 #[test]
 fn a_held_file_answers_every_request_on_its_path() {
     let dir = tempdir().unwrap();
@@ -311,7 +323,7 @@ fn a_held_file_answers_every_request_on_its_path() {
     host.hold(&path).unwrap();
     fs::rename(&path, &moved).unwrap();
 
-    assert!(matches!(host.file_read(&path), Err(FsError::NotFound)));
+    assert!(stale(&host.file_read(&path)));
     assert!(matches!(host.path_meta(&path), Err(FsError::NotFound)));
 
     assert_eq!(host.file_read(&moved).unwrap(), b"held");
@@ -483,10 +495,11 @@ fn a_rename_onto_itself_keeps_the_file_held() {
     assert!(host.release(&path), "the file must still be held");
 }
 
-/// A held file removed by another process frees its path: the path is
-/// missing, and a file created there is a new one, not the removed file.
+/// A held file removed by another process leaves its path stale: the path
+/// is missing, every request on the file there fails, a file created there
+/// included, until the host releases it.
 #[test]
-fn a_held_file_removed_outside_frees_its_path() {
+fn a_held_file_removed_outside_leaves_its_path_stale() {
     let dir = tempdir().unwrap();
     let path = at(dir.path(), "mbox");
     fs::write(&path, b"held").unwrap();
@@ -496,18 +509,77 @@ fn a_held_file_removed_outside_frees_its_path() {
     fs::remove_file(&path).unwrap();
 
     assert!(matches!(host.path_meta(&path), Err(FsError::NotFound)));
-    assert!(matches!(host.file_read(&path), Err(FsError::NotFound)));
+    assert!(stale(&host.file_read(&path)));
+    let created = host.file_write(&write(&path, b"new", FsFileWriteMode::Create));
+    assert!(stale(&created), "{created:?}");
+    assert!(!fs::exists(&path).unwrap());
 
+    assert!(host.release(&path), "released by the path it was held at");
     host.file_write(&write(&path, b"new", FsFileWriteMode::Create))
         .unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"new");
     assert_eq!(host.path_meta(&path).unwrap().len, 3);
+}
+
+/// A held file replaced behind the host (a new file renamed over it, as a
+/// compaction by another tool does) leaves its path stale: no request on
+/// the file at that path reaches the new file, which stays whole, while
+/// another path to the held file still reaches it.
+#[test]
+fn a_held_path_replaced_behind_the_host_reaches_no_other_file() {
+    let dir = tempdir().unwrap();
+    let path = at(dir.path(), "mbox");
+    let link = at(dir.path(), "link");
+    let other = at(dir.path(), "other");
+    let new = at(dir.path(), "new");
+    fs::write(&path, b"held").unwrap();
+    fs::hard_link(&path, &link).unwrap();
+    fs::write(&other, b"other").unwrap();
+
+    let mut host = FsHost::new();
+    host.hold(&path).unwrap();
+    fs::write(&new, b"replacement").unwrap();
+    fs::rename(&new, &path).unwrap();
+
+    let mut requests = || -> Vec<bool> {
+        vec![
+            stale(&host.file_read(&path)),
+            stale(&host.file_read_range(&read_range(&path, 0, 4))),
+            stale(&host.file_write_range(&write_range(&path, 0, b"HELD"))),
+            stale(&host.file_write(&write(&path, b"x", FsFileWriteMode::Create))),
+            stale(&host.file_write(&write(&path, b"x", FsFileWriteMode::Truncate))),
+            stale(&host.file_truncate(&FsFileTruncateParams {
+                path: path.clone(),
+                len: 1,
+            })),
+            stale(&host.file_sync(&path)),
+            stale(&host.file_copy(&path, &at(dir.path(), "copy"))),
+            stale(&host.file_copy(&other, &path)),
+            stale(&host.file_remove(&path)),
+            stale(&host.path_rename(&path, &at(dir.path(), "moved"))),
+            stale(&host.path_rename(&other, &path)),
+            stale(&host.hold(&path).map(|_| ())),
+        ]
+    };
+
+    let refused = requests();
+    assert!(refused.iter().all(|stale| *stale), "{refused:?}");
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert_eq!(fs::read(&other).unwrap(), b"other");
+    assert!(!fs::exists(at(dir.path(), "copy")).unwrap());
+    assert_eq!(host.path_meta(&path).unwrap().len, 11);
+
+    host.file_write_range(&write_range(&link, 0, b"HELD"))
+        .unwrap();
+    assert_eq!(fs::read(&link).unwrap(), b"HELD");
 
     assert!(host.release(&path), "released by the path it was held at");
+    assert!(!host.release(&link), "the held file was closed");
+    assert_eq!(host.file_read(&path).unwrap(), b"replacement");
 }
 
 /// A held file under a directory the host renames is found under the new
-/// path only.
+/// path only: the path it was held at, gone with its parent, is stale.
 #[test]
 fn a_held_file_follows_its_parent_renamed() {
     let dir = tempdir().unwrap();
@@ -522,10 +594,7 @@ fn a_held_file_follows_its_parent_renamed() {
 
     let meta = host.path_meta(&format!("{d}/m"));
     assert!(matches!(meta, Err(FsError::NotFound)), "old path: {meta:?}");
-    assert!(matches!(
-        host.file_read(&format!("{d}/m")),
-        Err(FsError::NotFound)
-    ));
+    assert!(stale(&host.file_read(&format!("{d}/m"))));
     assert_eq!(host.file_read(&format!("{e}/m")).unwrap(), b"held");
     assert!(host.release(&format!("{e}/m")));
 }

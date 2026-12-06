@@ -17,12 +17,20 @@
 //! [`FsHost::hold`] gives; every request on a path leading to that file,
 //! however spelled, then goes through it, until [`FsHost::release`].
 //!
-//! A held file is known by what it is, not by the path it was held at: its
-//! device and inode on Unix, its volume and file index elsewhere, read when
-//! it is held. Each request first reads what its path leads to (a stat on
-//! Unix, which opens nothing), so a held file renamed, removed or replaced,
-//! by this host or another process, is reached by the path that leads to it
-//! now, and the path it left answers what is there now.
+//! A held file is known by what it is: its device and inode on Unix, its
+//! volume and file index elsewhere, read when it is held. Each request first
+//! reads what its path leads to (a stat on Unix, which opens nothing), so a
+//! held file renamed by this host or another process is reached by any path
+//! that leads to it now.
+//!
+//! The path a file was held at, as spelled, never reaches another file:
+//! once it no longer leads to the held file (another process renamed,
+//! removed or replaced it), every request on the file at that path fails
+//! instead of opening what is there now, so a lock taken on the held file
+//! never covers a write to a file nobody locked. The failure is
+//! [`FsError::Failed`] of kind [`io::ErrorKind::StaleNetworkFileHandle`]
+//! (`ESTALE`), which a coroutine tells apart. A rename by this host carries
+//! the held path along.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -52,7 +60,9 @@ use log::trace;
 /// parent as [`FsError::NotFound`] (a file standing where a directory is
 /// expected included), a path taken as [`FsError::AlreadyExists`], a
 /// refusal as [`FsError::PermissionDenied`], anything else as
-/// [`FsError::Failed`] keeping the [`io::Error`] whole.
+/// [`FsError::Failed`] keeping the [`io::Error`] whole. A request on the
+/// path a file was held at, once that path no longer leads to it, fails as
+/// [`FsError::Failed`] of kind [`io::ErrorKind::StaleNetworkFileHandle`].
 #[derive(Debug, Default)]
 pub struct FsHost {
     held: Vec<FsHeld>,
@@ -144,18 +154,23 @@ impl FsHost {
     ///
     /// Until [`Self::release`], every request on a path leading to this
     /// file, however spelled (`./`, `//`, a symbolic link, its canonical
-    /// form), reads, writes, truncates, syncs and copies through this
-    /// descriptor, never opening another, so a lock taken on it stays. A
-    /// path that no longer leads to it (the file renamed, removed or
-    /// replaced) answers what is there now. [`FsHost::path_meta`] always
-    /// reads the path itself.
+    /// form), reads, writes, truncates, syncs, copies, removes and renames
+    /// through this descriptor, never opening another, so a lock taken on it
+    /// stays. Another path that no longer leads to it answers what is there
+    /// now, but `path` itself, as spelled here, never reaches another file:
+    /// once the file was renamed, removed or replaced behind the host, every
+    /// such request on `path` fails as [`FsError::Failed`] of kind
+    /// [`io::ErrorKind::StaleNetworkFileHandle`], and so does holding it
+    /// again. A [`FsHost::path_rename`] of the held file carries `path`
+    /// along to its new name. [`FsHost::path_meta`] always reads the path
+    /// itself.
     ///
     /// The host forgets the file, closing its descriptor, once a request
     /// removing it succeeded: [`FsHost::file_remove`] on a path leading to
     /// it, a recursive [`FsHost::dir_remove`] of a directory holding it, a
     /// [`FsHost::path_rename`] of another file over it.
     pub fn hold(&mut self, path: &str) -> Result<&File, FsError> {
-        if let Some(i) = self.held_position(path) {
+        if let Some(i) = self.held_position(path)? {
             return Ok(&self.held[i].file);
         }
 
@@ -169,13 +184,18 @@ impl FsHost {
         Ok(&self.held[i].file)
     }
 
-    /// Closes the held file `path` leads to, else the one held at that very
-    /// path (since renamed or removed); returns whether one was.
+    /// Closes the file held at that very path, else the held file `path`
+    /// leads to; returns whether one was.
     pub fn release(&mut self, path: &str) -> bool {
         trace!("release file {path}");
 
-        let i = self.held_position(path);
-        let i = i.or_else(|| self.held.iter().position(|held| held.path == path));
+        let id = FsId::of_path(path).ok();
+        let same = |held: &FsHeld| id.as_ref() == Some(&held.id);
+        let named = |held: &FsHeld| held.path == path;
+
+        let i = self.held.iter().position(|held| named(held) && same(held));
+        let i = i.or_else(|| self.held.iter().position(named));
+        let i = i.or_else(|| self.held.iter().position(same));
 
         match i {
             Some(i) => {
@@ -208,7 +228,7 @@ impl FsHost {
 
         trace!("write file {path} ({} bytes, {mode:?})", bytes.len());
 
-        if let Some(mut file) = self.held(path) {
+        if let Some(mut file) = self.held(path)? {
             if *mode == FsFileWriteMode::CreateNew {
                 return Err(FsError::AlreadyExists);
             }
@@ -301,7 +321,7 @@ impl FsHost {
     pub fn file_remove(&mut self, path: &str) -> Result<(), FsError> {
         trace!("remove file {path}");
 
-        let held = self.held_named(path);
+        let held = self.held_named(path)?;
         fs::remove_file(path).map_err(fs_error)?;
 
         if let Some(i) = held {
@@ -320,6 +340,8 @@ impl FsHost {
     pub fn file_copy(&self, from: &str, to: &str) -> Result<u64, FsError> {
         trace!("copy file {from} to {to}");
 
+        let held_source = self.held(from)?;
+        let held_target = self.held(to)?;
         let source = FsId::of_path(from).map_err(fs_error)?;
         let target = FsId::of_path(to).ok();
 
@@ -328,9 +350,6 @@ impl FsHost {
             let err = io::Error::new(io::ErrorKind::InvalidInput, err);
             return Err(FsError::failed(err));
         }
-
-        let held_source = self.held_by(&source);
-        let held_target = target.as_ref().and_then(|id| self.held_by(id));
 
         if held_source.is_none() && held_target.is_none() {
             return fs::copy(from, to).map_err(fs_error);
@@ -370,7 +389,7 @@ impl FsHost {
     pub fn file_sync(&self, path: &str) -> Result<(), FsError> {
         trace!("sync file {path}");
 
-        if let Some(file) = self.held(path) {
+        if let Some(file) = self.held(path)? {
             return file.sync_all().map_err(fs_error);
         }
 
@@ -451,8 +470,9 @@ impl FsHost {
         sync_dir(path).map_err(fs_error)
     }
 
-    /// Renames `from` to `to`; a held file `to` named, replaced by another,
-    /// is forgotten once the rename succeeded.
+    /// Renames `from` to `to`; a held file `from` named is held at `to`
+    /// from then on, and a held file `to` named, replaced by another, is
+    /// forgotten, once the rename succeeded.
     ///
     /// A path renamed onto itself, or onto another path to the same file,
     /// changes nothing. A directory renamed over a file fails with
@@ -460,9 +480,8 @@ impl FsHost {
     pub fn path_rename(&mut self, from: &str, to: &str) -> Result<(), FsError> {
         trace!("rename {from} to {to}");
 
-        let replaced = self
-            .held_named(to)
-            .filter(|i| self.held_named(from) != Some(*i));
+        let moved = self.held_named(from)?;
+        let replaced = self.held_named(to)?.filter(|i| moved != Some(*i));
 
         if let Err(err) = fs::rename(from, to) {
             let dir = || fs::metadata(from).is_ok_and(|meta| meta.is_dir());
@@ -472,6 +491,10 @@ impl FsHost {
                 io::ErrorKind::NotADirectory if dir() && file() => Err(FsError::failed(err)),
                 _ => Err(fs_error(err)),
             };
+        }
+
+        if let Some(i) = moved {
+            self.held[i].path = to.to_owned();
         }
 
         if let Some(i) = replaced {
@@ -579,48 +602,54 @@ impl FsHost {
     /// The file at `path`: the held one it leads to, or one opened with
     /// `options`.
     fn open(&self, path: &str, options: &OpenOptions) -> Result<FsFile<'_>, FsError> {
-        match self.held(path) {
+        match self.held(path)? {
             Some(file) => Ok(FsFile::Held(file)),
             None => options.open(path).map(FsFile::Own).map_err(fs_error),
         }
     }
 
-    /// The held file `path` leads to, symbolic links followed.
-    fn held(&self, path: &str) -> Option<&File> {
-        self.held_position(path).map(|i| &self.held[i].file)
+    /// The held file a request on `path` goes through, as
+    /// [`Self::held_position`] finds it.
+    fn held(&self, path: &str) -> Result<Option<&File>, FsError> {
+        let i = self.held_position(path)?;
+        Ok(i.map(|i| &self.held[i].file))
     }
 
-    /// The held file whose identity is `id`.
-    fn held_by(&self, id: &FsId) -> Option<&File> {
-        let held = self.held.iter().find(|held| held.id == *id);
-        held.map(|held| &held.file)
-    }
-
-    /// Where the held file `path` leads to is, symbolic links followed.
-    fn held_position(&self, path: &str) -> Option<usize> {
+    /// Where the held file a request on `path` goes through is: the one
+    /// held at that very path, else the one `path` leads to, symbolic links
+    /// followed.
+    ///
+    /// A path a file was held at that no longer leads to it fails, so that
+    /// a request on it never reaches a file nobody holds.
+    fn held_position(&self, path: &str) -> Result<Option<usize>, FsError> {
         if self.held.is_empty() {
-            return None;
+            return Ok(None);
         }
 
-        let id = FsId::of_path(path).ok()?;
-        self.held.iter().position(|held| held.id == id)
+        let id = FsId::of_path(path).ok();
+        let same = |held: &FsHeld| id.as_ref() == Some(&held.id);
+        let named = |held: &FsHeld| held.path == path;
+
+        if !self.held.iter().any(named) {
+            return Ok(self.held.iter().position(same));
+        }
+
+        match self.held.iter().position(|held| named(held) && same(held)) {
+            Some(i) => Ok(Some(i)),
+            None => Err(fs_held_stale(path)),
+        }
     }
 
-    /// Where the held file `path` names is, its last component not
-    /// followed: a symbolic link names no held file, since removing or
-    /// replacing it leaves its target.
-    fn held_named(&self, path: &str) -> Option<usize> {
-        if self.held.is_empty() {
-            return None;
-        }
+    /// Where the held file `path` names is, as [`Self::held_position`]
+    /// finds it, its last component not followed: a symbolic link names no
+    /// held file, since removing or replacing it leaves its target.
+    fn held_named(&self, path: &str) -> Result<Option<usize>, FsError> {
+        let Some(i) = self.held_position(path)? else {
+            return Ok(None);
+        };
 
-        let meta = fs::symlink_metadata(path).ok()?;
-
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-
-        self.held_position(path)
+        let link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+        Ok((!link).then_some(i))
     }
 
     /// Marks in `inside` the held files found under `dir`, symbolic links
@@ -718,4 +747,11 @@ fn fs_error(err: io::Error) -> FsError {
         io::ErrorKind::PermissionDenied => FsError::PermissionDenied,
         _ => FsError::failed(err),
     }
+}
+
+/// The failure of a request on the path `path` a file was held at, which no
+/// longer leads to it: `ESTALE`, a handle whose file is no longer there.
+fn fs_held_stale(path: &str) -> FsError {
+    let err = format!("{path} no longer leads to the file held open at it");
+    FsError::failed(io::Error::new(io::ErrorKind::StaleNetworkFileHandle, err))
 }

@@ -33,12 +33,17 @@ Under the `fs` feature, `FsHost` SHALL answer every request of io-free's filesys
 
 ### Requirement: A held file answers every request on a path leading to it
 
-`FsHost::hold` SHALL open an existing file for reading and writing and keep it open, giving its descriptor, until `FsHost::release`. The host SHALL know a held file by its identity (device and inode on Unix, volume and file index elsewhere), read when held, never by the path it was held at. Every data request (read, write, range, truncation, sync, copy) on a path that leads to a held file when asked, however spelled, SHALL go through its descriptor and never open another, so a lock taken on it, a classic POSIX fcntl lock included, stays; a path that no longer leads to it SHALL be answered as any path. `FsPathMeta` SHALL always read the path itself. The host SHALL forget a held file, closing it, only once a request of its own removing it succeeded: a file removal of a path naming it, a recursive removal of a directory holding it, a rename of another file over it. A rename of a path onto itself, or onto another path to the same file, SHALL change nothing. `release` SHALL close the held file its path leads to, else the one held at that very path.
+`FsHost::hold` SHALL open an existing file for reading and writing and keep it open, giving its descriptor, until `FsHost::release`. The host SHALL know a held file by its identity (device and inode on Unix, volume and file index elsewhere), read when held. Every request on the file (read, write, range, truncation, sync, copy, file removal, rename) on a path that leads to a held file when asked, however spelled, SHALL go through its descriptor and never open another, so a lock taken on it, a classic POSIX fcntl lock included, stays. The path a file was held at, as spelled, SHALL never reach another file: once it no longer leads to the held file (renamed, removed or replaced behind the host), every such request on that path, a `Create` write and a new `hold` included, SHALL fail with `FsError::Failed` whose source is an `io::Error` of kind `StaleNetworkFileHandle` (`ESTALE`), writing nothing, so a lock taken on the held file never covers a write to a file nobody locked; any other path that no longer leads to a held file SHALL be answered as any path. A rename by the host of a path naming a held file SHALL carry the held path along to the new name. `FsPathMeta` SHALL always read the path itself. The host SHALL forget a held file, closing it, only once a request of its own removing it succeeded: a file removal of a path naming it, a recursive removal of a directory holding it, a rename of another file over it. A rename of a path onto itself, or onto another path to the same file, SHALL change nothing. `release` SHALL close the file held at that very path, else the held file its path leads to.
 
 #### Scenario: A held file renamed behind the host
 - GIVEN a held file renamed by another process
 - WHEN a coroutine reads the old path, then reads, writes a range and stats the new one
-- THEN the old path answers `NotFound`, and each request on the new path goes to the held file through its descriptor
+- THEN the old path fails as stale, and each request on the new path goes to the held file through its descriptor
+
+#### Scenario: A held file replaced behind the host
+- GIVEN a held file another process replaced, writing a new file and renaming it over the path the file was held at
+- WHEN a coroutine reads, writes, truncates, syncs, copies, removes, renames or holds that path
+- THEN each request fails as stale and the new file stays whole, while another path still leading to the held file reaches it through its descriptor
 
 #### Scenario: A held file reached by another spelling
 - GIVEN a held file whose permissions no longer let it be opened
