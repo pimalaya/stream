@@ -25,12 +25,14 @@
 //! (kind, proxy endpoint, source). Credentials never reach the logs.
 
 use std::{
-    env, fmt, io,
+    env,
+    ffi::OsString,
+    io,
     net::{Ipv6Addr, TcpStream, ToSocketAddrs},
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use io_proxy::{
     client::{HANDLE, IO, run},
     http::connect::{HttpCredentials, http_connect},
@@ -81,9 +83,11 @@ pub enum Proxy {
     ///
     /// A `no_proxy` match (plus loopback, always) bypasses the proxy;
     /// otherwise `all_proxy` wins, then `https_proxy`. Both the lowercase
-    /// and uppercase spellings are read, lowercase first. A variable that
-    /// fails to parse is skipped, except one naming an `https` proxy,
-    /// which fails the connect rather than going direct.
+    /// and uppercase spellings are read, lowercase first, an empty value
+    /// counting as unset. Only the first variable set is read: a value
+    /// that is not a proxy URL ([`Self::from_url`]) fails the connect,
+    /// naming the variable and the cause, rather than going on to the
+    /// next variable or connecting directly.
     #[default]
     System,
 }
@@ -113,7 +117,11 @@ impl Proxy {
         let url = Url::parse(raw).context("parse proxy url")?;
 
         if url.scheme() == "https" {
-            return Err(ProxyTlsUnsupported(url_location(&url)).into());
+            bail!(
+                "proxy url {} asks for TLS to the proxy, which is not supported: a \
+                 proxy speaking plain HTTP is named `http://`",
+                url_location(&url)
+            );
         }
 
         let host = url
@@ -186,8 +194,9 @@ impl Proxy {
     /// returned stream is positioned at the start of the tunnel, ready
     /// for the caller's TLS handshake or plaintext protocol.
     ///
-    /// [`Self::System`] fails when the environment names an `https`
-    /// proxy, rather than connecting directly ([`Self::from_url`]).
+    /// [`Self::System`] fails when the first proxy variable set in the
+    /// environment is not a proxy URL (an `https` one included), rather
+    /// than connecting directly ([`Self::from_url`]).
     ///
     /// An IPv6 literal is taken with or without its URL brackets.
     pub fn connect(&self, host: &str, port: u16) -> Result<TcpStream> {
@@ -272,34 +281,38 @@ impl Proxy {
     /// `target_host`, returning the concrete proxy and a label naming
     /// the source (for logs).
     ///
-    /// Fails as [`Self::from_vars`] does.
+    /// Fails as [`Self::from_vars`] does, a `no_proxy` match bypassing
+    /// the variables unread.
     fn from_env(target_host: &str) -> Result<(Self, &'static str)> {
         if Self::bypasses(target_host) {
             return Ok((Self::None, "no_proxy"));
         }
 
-        Self::from_vars(Self::env_var)
+        Self::from_vars(|name| env::var_os(name))
     }
 
-    /// Resolves the proxy the first valid of `all_proxy` and
-    /// `https_proxy` names, `var` reading each variable, returning it
-    /// with a label naming its source (for logs).
+    /// Resolves the proxy the first set of `all_proxy`, `ALL_PROXY`,
+    /// `https_proxy` and `HTTPS_PROXY` names, `var` reading each
+    /// variable, returning it with the variable's name (for logs), or
+    /// [`Self::None`] when none is set. An empty value counts as unset.
     ///
-    /// A variable that fails to parse is logged and skipped, except one
-    /// naming an `https` proxy: it fails the resolution, so a user asking
-    /// for a proxy never connects directly.
-    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<(Self, &'static str)> {
-        for (name, label) in [("all_proxy", "all_proxy"), ("https_proxy", "https_proxy")] {
-            let Some(raw) = var(name) else {
+    /// The first variable set is the only one read: when its value is
+    /// not UTF-8 or not a proxy URL ([`Self::from_url`]), the resolution
+    /// fails, naming the variable and the cause, never the credentials,
+    /// rather than going on to the next variable or to a direct
+    /// connection, so a typo never bypasses the proxy the user asked for.
+    fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<(Self, &'static str)> {
+        for name in ["all_proxy", "ALL_PROXY", "https_proxy", "HTTPS_PROXY"] {
+            let Some(raw) = var(name).filter(|raw| !raw.is_empty()) else {
                 continue;
             };
-            match Self::from_url(&raw) {
-                Ok(proxy) => return Ok((proxy, label)),
-                Err(err) if err.is::<ProxyTlsUnsupported>() => {
-                    return Err(err.context(format!("invalid {label}")));
-                }
-                Err(err) => debug!("ignoring invalid {label}: {err:#}"),
-            }
+
+            let proxy = match raw.into_string() {
+                Ok(raw) => Self::from_url(&raw),
+                Err(_) => Err(anyhow!("value is not UTF-8")),
+            };
+
+            return Ok((proxy.with_context(|| format!("invalid {name}"))?, name));
         }
 
         Ok((Self::None, "direct"))
@@ -355,33 +368,22 @@ impl Proxy {
     }
 }
 
-/// A proxy URL asking for TLS between the client and the proxy, which
-/// this crate does not speak, holding the URL's scheme, host and port.
-#[derive(Debug)]
-struct ProxyTlsUnsupported(String);
-
-impl fmt::Display for ProxyTlsUnsupported {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "proxy url {} asks for TLS to the proxy, which is not supported: a \
-             proxy speaking plain HTTP is named `http://`",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for ProxyTlsUnsupported {}
-
 /// The scheme, host and port of `url`, all an error or a log shows of
 /// a proxy URL: its userinfo, path and query may hold credentials.
+///
+/// A URL with no host shows its scheme only when it is a proxy scheme: a
+/// value written without one, `alice:secret@proxy:3128`, parses with the
+/// username as its scheme.
 fn url_location(url: &Url) -> String {
     let scheme = url.scheme();
 
     match (url.host_str(), url.port()) {
         (Some(host), Some(port)) => format!("{scheme}://{host}:{port}"),
         (Some(host), None) => format!("{scheme}://{host}"),
-        (None, _) => format!("{scheme}:"),
+        (None, _) if matches!(scheme, "socks5" | "socks5h" | "socks" | "http" | "https") => {
+            format!("{scheme}:")
+        }
+        (None, _) => String::from("without a `scheme://`"),
     }
 }
 
@@ -441,7 +443,6 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::{Shutdown, TcpListener},
-        sync::Mutex,
         thread::{self, JoinHandle},
         time::Duration,
     };
@@ -450,7 +451,6 @@ mod tests {
         client::ProxyClientError, http::connect::HttpConnectError,
         socks::v5::connect::Socks5ConnectError,
     };
-    use log::{LevelFilter, Log, Metadata, Record};
     use secrecy::ExposeSecret;
 
     use super::*;
@@ -559,12 +559,36 @@ mod tests {
         );
     }
 
+    /// Reads the variables of `set` as [`Proxy::from_vars`] reads the
+    /// environment, any other being unset.
+    fn vars(set: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |name| {
+            set.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(*value))
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn from_vars_fails_on_an_https_proxy_rather_than_going_direct() {
+    fn from_vars_fails_on_a_variable_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+
         let var = |name: &str| match name {
-            "https_proxy" => Some(String::from("https://alice:hunter2@proxy.corp:3128")),
+            "all_proxy" => Some(OsString::from_vec(
+                b"socks5://al\xffice:hunter2@host".to_vec(),
+            )),
+            "https_proxy" => Some(OsString::from("http://proxy.corp:3128")),
             _ => None,
         };
+        let err = Proxy::from_vars(var).unwrap_err();
+
+        assert_eq!(format!("{err:#}"), "invalid all_proxy: value is not UTF-8");
+    }
+
+    #[test]
+    fn from_vars_fails_on_an_https_proxy_rather_than_going_direct() {
+        let var = vars(&[("https_proxy", "https://alice:hunter2@proxy.corp:3128")]);
         let err = Proxy::from_vars(var).unwrap_err();
         assert_eq!(
             format!("{err:#}"),
@@ -573,43 +597,151 @@ mod tests {
              named `http://`"
         );
 
-        let var = |name: &str| match name {
-            "all_proxy" => Some(String::from("https://proxy.corp")),
-            "https_proxy" => Some(String::from("http://proxy.corp:3128")),
-            _ => None,
-        };
+        let var = vars(&[
+            ("all_proxy", "https://proxy.corp"),
+            ("https_proxy", "http://proxy.corp:3128"),
+        ]);
         let err = Proxy::from_vars(var).unwrap_err();
         assert!(
             format!("{err:#}").starts_with("invalid all_proxy: proxy url https://proxy.corp "),
             "got {err:#}"
         );
+    }
 
-        let var = |name: &str| match name {
-            "all_proxy" => Some(String::from("htp://proxy.corp:3128")),
-            "https_proxy" => Some(String::from("https://al%FFice:hunter2@proxy.corp")),
-            _ => None,
-        };
+    #[test]
+    fn from_vars_fails_on_a_malformed_variable_rather_than_trying_the_next_one() {
+        let var = vars(&[
+            ("all_proxy", "htp://proxy.corp:3128"),
+            ("https_proxy", "http://proxy.corp:3128"),
+        ]);
         let err = Proxy::from_vars(var).unwrap_err();
-        assert!(
-            format!("{err:#}").starts_with("invalid https_proxy: proxy url https://proxy.corp "),
-            "got {err:#}"
+
+        assert_eq!(
+            format!("{err:#}"),
+            "invalid all_proxy: unsupported proxy scheme `htp` in htp://proxy.corp:3128"
         );
     }
 
     #[test]
-    fn from_vars_skips_a_malformed_variable_for_the_next_one() {
-        let var = |name: &str| match name {
-            "all_proxy" => Some(String::from("htp://proxy.corp:3128")),
-            "https_proxy" => Some(String::from("http://proxy.corp:3128")),
-            _ => None,
-        };
-        let (proxy, source) = Proxy::from_vars(var).unwrap();
+    fn from_vars_fails_on_each_kind_of_malformed_variable_rather_than_going_direct() {
+        let cases: [(&'static [(&'static str, &'static str)], &str); 8] = [
+            (
+                &[("all_proxy", "htp://proxy.corp:3128")],
+                "invalid all_proxy: unsupported proxy scheme `htp` in htp://proxy.corp:3128",
+            ),
+            (
+                &[("https_proxy", "sock5://proxy.corp")],
+                "invalid https_proxy: unsupported proxy scheme `sock5` in sock5://proxy.corp",
+            ),
+            (
+                &[("https_proxy", "proxy.corp:3128")],
+                "invalid https_proxy: proxy url without a `scheme://` has no host",
+            ),
+            (
+                &[("all_proxy", "http://proxy.corp:99999")],
+                "invalid all_proxy: parse proxy url: invalid port number",
+            ),
+            (
+                &[("https_proxy", "https://proxy corp:3128")],
+                "invalid https_proxy: parse proxy url: invalid international domain name",
+            ),
+            (
+                &[("all_proxy", "socks5://alice@proxy.corp:1080")],
+                "invalid all_proxy: proxy url socks5://proxy.corp:1080 has invalid \
+                 SOCKS5 credentials: SOCKS5 password empty (min 1 byte)",
+            ),
+            (
+                &[("https_proxy", "http://al%FFice:hunter2@proxy.corp")],
+                "invalid https_proxy: proxy url http://proxy.corp has a username \
+                 that is not UTF-8",
+            ),
+            (
+                &[("HTTPS_PROXY", "socks5://alice:hunt%FFer2@proxy.corp")],
+                "invalid HTTPS_PROXY: proxy url socks5://proxy.corp has a password \
+                 that is not UTF-8",
+            ),
+        ];
 
+        for (set, expected) in cases {
+            let err = Proxy::from_vars(vars(set)).unwrap_err();
+            assert_eq!(format!("{err:#}"), expected);
+        }
+    }
+
+    #[test]
+    fn from_vars_takes_an_empty_variable_as_unset() {
+        let var = vars(&[("all_proxy", ""), ("https_proxy", "http://proxy.corp:3128")]);
+        let (proxy, source) = Proxy::from_vars(var).unwrap();
         assert!(
             matches!(proxy, Proxy::Http { port: 3128, .. }),
             "got {proxy:?}"
         );
         assert_eq!(source, "https_proxy");
+
+        let var = vars(&[("all_proxy", ""), ("ALL_PROXY", "socks5://proxy.corp")]);
+        let (proxy, source) = Proxy::from_vars(var).unwrap();
+        assert!(
+            matches!(proxy, Proxy::Socks5 { port: 1080, .. }),
+            "got {proxy:?}"
+        );
+        assert_eq!(source, "ALL_PROXY");
+
+        let var = vars(&[("all_proxy", ""), ("HTTPS_PROXY", "")]);
+        let (proxy, source) = Proxy::from_vars(var).unwrap();
+        assert!(matches!(proxy, Proxy::None), "got {proxy:?}");
+        assert_eq!(source, "direct");
+    }
+
+    #[test]
+    fn from_vars_reads_only_the_first_variable_set() {
+        let var = vars(&[
+            ("all_proxy", "socks5://proxy.corp"),
+            ("https_proxy", "htp://alice:hunter2@proxy.corp:3128"),
+        ]);
+        let (proxy, source) = Proxy::from_vars(var).unwrap();
+        assert!(matches!(proxy, Proxy::Socks5 { .. }), "got {proxy:?}");
+        assert_eq!(source, "all_proxy");
+
+        let var = vars(&[
+            ("all_proxy", "http://proxy.corp:3128"),
+            ("ALL_PROXY", "sock5://proxy.corp"),
+        ]);
+        let (proxy, source) = Proxy::from_vars(var).unwrap();
+        assert!(matches!(proxy, Proxy::Http { .. }), "got {proxy:?}");
+        assert_eq!(source, "all_proxy");
+
+        let var = vars(&[
+            ("all_proxy", "sock5://proxy.corp"),
+            ("ALL_PROXY", "socks5://proxy.corp"),
+        ]);
+        let err = Proxy::from_vars(var).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "invalid all_proxy: unsupported proxy scheme `sock5` in sock5://proxy.corp"
+        );
+    }
+
+    #[test]
+    fn from_vars_fails_on_a_malformed_variable_without_its_credentials() {
+        let values: [&'static [(&'static str, &'static str)]; 6] = [
+            &[(
+                "all_proxy",
+                "htp://alice:hunter2@proxy.corp:3128/p?k=hunter2",
+            )],
+            &[("all_proxy", "http://alice:hunter2@proxy.corp:99999")],
+            &[("all_proxy", "https://alice:hunter2@proxy.corp")],
+            &[("all_proxy", "http://al%3Aice:hunter2@proxy.corp")],
+            &[("all_proxy", "socks5://al%FFice:hunter2@proxy.corp")],
+            &[("all_proxy", "alice:hunter2@proxy.corp:3128")],
+        ];
+
+        for set in values {
+            let err = Proxy::from_vars(vars(set)).unwrap_err();
+            let shown = format!("{err:#} {err:?}");
+            assert!(shown.starts_with("invalid all_proxy: "), "got {shown}");
+            assert!(!shown.contains("hunter2"), "got {shown}");
+            assert!(!shown.contains("alice"), "got {shown}");
+        }
     }
 
     #[test]
@@ -630,53 +762,6 @@ mod tests {
 
         let err = Proxy::from_url("http://alice:hunter2@proxy.corp:99999").unwrap_err();
         assert!(!format!("{err:#}").contains("hunter2"), "got {err:#}");
-    }
-
-    /// Debug records of this module, kept for the test reading them.
-    static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-    /// A logger keeping every record of this module in [`RECORDS`].
-    struct RecordsLog;
-
-    impl Log for RecordsLog {
-        fn enabled(&self, _: &Metadata) -> bool {
-            true
-        }
-
-        fn log(&self, record: &Record) {
-            if record.target() == module_path!().trim_end_matches("::tests") {
-                RECORDS.lock().unwrap().push(record.args().to_string());
-            }
-        }
-
-        fn flush(&self) {}
-    }
-
-    #[test]
-    fn from_vars_logs_a_malformed_variable_without_its_password() {
-        static LOGGER: RecordsLog = RecordsLog;
-        let _ = log::set_logger(&LOGGER);
-        log::set_max_level(LevelFilter::Debug);
-
-        let var = |name: &str| match name {
-            "all_proxy" => Some(String::from("htp://alice:hunter2@proxy.corp:3128")),
-            _ => None,
-        };
-        let (proxy, source) = Proxy::from_vars(var).unwrap();
-
-        assert!(matches!(proxy, Proxy::None), "got {proxy:?}");
-        assert_eq!(source, "direct");
-
-        let records = RECORDS.lock().unwrap();
-        let record = records
-            .iter()
-            .find(|record| record.contains("all_proxy"))
-            .expect("a record for all_proxy");
-        assert_eq!(
-            record,
-            "ignoring invalid all_proxy: unsupported proxy scheme `htp` in htp://proxy.corp:3128"
-        );
-        assert!(!records.iter().any(|record| record.contains("hunter2")));
     }
 
     #[test]
