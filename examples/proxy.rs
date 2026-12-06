@@ -7,6 +7,10 @@
 //! application, and the wrong one for a call site whose proxy comes
 //! from a config file, which is the field set here.
 //!
+//! `PROXY` takes a `socks5://`, `socks5h://`, `socks://` or `http://`
+//! URL, with optional credentials; `https://` is refused, TLS to the
+//! proxy being unsupported.
+//!
 //! Run with:
 //! `HOST=imap.example.org PORT=993 PROXY=socks5://127.0.0.1:1080 cargo run --example proxy`
 
@@ -24,8 +28,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let host = env::var("HOST")?;
     let port: u16 = env::var("PORT").unwrap_or_else(|_| "993".into()).parse()?;
 
-    // NOTE: `socks5://`, `socks5h://`, `socks://`, `http://` and
-    // `https://` parse, with optional credentials in the URL
     let proxy = match env::var("PROXY") {
         Ok(url) => Proxy::from_url(&url)?,
         Err(_) => Proxy::System,

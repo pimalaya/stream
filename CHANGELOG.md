@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING**: `proxy::Proxy::from_url` refuses an `https://` proxy URL, with or without credentials, instead of taking it as plain HTTP `CONNECT`: `https` means TLS between the client and the proxy, which this crate does not speak, so a `Proxy-Authorization` believed encrypted went in clear. The error names the proxy by its scheme, host and port only and says that a proxy speaking plain HTTP is named `http://`. An `all_proxy` or `https_proxy` naming an `https` proxy fails the connection of `Proxy::System` rather than being skipped, so it never falls through to a direct connection; any other malformed variable is still skipped.
 - Moved to io-proxy's io-free coroutines (its `coroutine-v2` branch, taken by a git pin): `proxy::Proxy` runs the SOCKS5 and HTTP `CONNECT` handshakes through io-proxy's blocking pump, under the same connect, read and write deadlines and the same error contexts. The socket still starts at the target's first byte, the pump reading one byte at a time.
 
   A proxy closing the stream mid-handshake now fails with the handshake's own end-of-stream error (`SOCKS5 connect failed: reached unexpected EOF`, `HTTP CONNECT failed: reached unexpected EOF`) under the same context, instead of an `UnexpectedEof` I/O error.

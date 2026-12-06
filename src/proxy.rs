@@ -25,7 +25,7 @@
 //! (kind, proxy endpoint, source). Credentials never reach the logs.
 
 use std::{
-    env, io,
+    env, fmt, io,
     net::{Ipv6Addr, TcpStream, ToSocketAddrs},
     time::Duration,
 };
@@ -81,7 +81,9 @@ pub enum Proxy {
     ///
     /// A `no_proxy` match (plus loopback, always) bypasses the proxy;
     /// otherwise `all_proxy` wins, then `https_proxy`. Both the lowercase
-    /// and uppercase spellings are read, lowercase first.
+    /// and uppercase spellings are read, lowercase first. A variable that
+    /// fails to parse is skipped, except one naming an `https` proxy,
+    /// which fails the connect rather than going direct.
     #[default]
     System,
 }
@@ -91,7 +93,11 @@ impl Proxy {
     /// `http://proxy.corp:3128`.
     ///
     /// `socks5`, `socks5h` and `socks` map to [`Self::Socks5`]; `http`
-    /// and `https` map to [`Self::Http`] (`CONNECT` tunnelling).
+    /// maps to [`Self::Http`] (`CONNECT` tunnelling). `https` fails, with
+    /// or without credentials: it means TLS between the client and the
+    /// proxy, which this crate does not speak, and taking it as plain
+    /// HTTP would send a `Proxy-Authorization` believed encrypted in
+    /// clear. A proxy speaking plain HTTP is named `http://`.
     ///
     /// A username makes credentials, the password empty when absent. Both
     /// are percent-decoded as UTF-8, so `al%40ice` authenticates as
@@ -105,6 +111,10 @@ impl Proxy {
     /// its userinfo, path or query, which may hold credentials.
     pub fn from_url(raw: &str) -> Result<Self> {
         let url = Url::parse(raw).context("parse proxy url")?;
+
+        if url.scheme() == "https" {
+            return Err(ProxyTlsUnsupported(url_location(&url)).into());
+        }
 
         let host = url
             .host_str()
@@ -149,7 +159,7 @@ impl Proxy {
                 let port = url.port().unwrap_or(1080);
                 Ok(Self::Socks5 { host, port, auth })
             }
-            "http" | "https" => {
+            "http" => {
                 if auth.as_ref().is_some_and(|auth| auth.user.contains(':')) {
                     bail!(
                         "proxy url {} has a username holding a colon, which Basic \
@@ -175,6 +185,9 @@ impl Proxy {
     /// before), so `no_proxy` sees the actual target. On success the
     /// returned stream is positioned at the start of the tunnel, ready
     /// for the caller's TLS handshake or plaintext protocol.
+    ///
+    /// [`Self::System`] fails when the environment names an `https`
+    /// proxy, rather than connecting directly ([`Self::from_url`]).
     ///
     /// An IPv6 literal is taken with or without its URL brackets.
     pub fn connect(&self, host: &str, port: u16) -> Result<TcpStream> {
@@ -205,7 +218,7 @@ impl Proxy {
         };
 
         let (proxy, source) = match self {
-            Self::System => Self::from_env(host),
+            Self::System => Self::from_env(host)?,
             other => (other.clone(), "config"),
         };
 
@@ -258,9 +271,11 @@ impl Proxy {
     /// Resolves [`Self::System`] against the environment for
     /// `target_host`, returning the concrete proxy and a label naming
     /// the source (for logs).
-    fn from_env(target_host: &str) -> (Self, &'static str) {
+    ///
+    /// Fails as [`Self::from_vars`] does.
+    fn from_env(target_host: &str) -> Result<(Self, &'static str)> {
         if Self::bypasses(target_host) {
-            return (Self::None, "no_proxy");
+            return Ok((Self::None, "no_proxy"));
         }
 
         Self::from_vars(Self::env_var)
@@ -269,19 +284,25 @@ impl Proxy {
     /// Resolves the proxy the first valid of `all_proxy` and
     /// `https_proxy` names, `var` reading each variable, returning it
     /// with a label naming its source (for logs).
-    fn from_vars(var: impl Fn(&str) -> Option<String>) -> (Self, &'static str) {
+    ///
+    /// A variable that fails to parse is logged and skipped, except one
+    /// naming an `https` proxy: it fails the resolution, so a user asking
+    /// for a proxy never connects directly.
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<(Self, &'static str)> {
         for (name, label) in [("all_proxy", "all_proxy"), ("https_proxy", "https_proxy")] {
             let Some(raw) = var(name) else {
                 continue;
             };
             match Self::from_url(&raw) {
-                Ok(proxy) => return (proxy, label),
-                // NOTE: a malformed variable must not abort the connection
+                Ok(proxy) => return Ok((proxy, label)),
+                Err(err) if err.is::<ProxyTlsUnsupported>() => {
+                    return Err(err.context(format!("invalid {label}")));
+                }
                 Err(err) => debug!("ignoring invalid {label}: {err:#}"),
             }
         }
 
-        (Self::None, "direct")
+        Ok((Self::None, "direct"))
     }
 
     /// Whether `host` bypasses the proxy: loopback always, plus any
@@ -333,6 +354,24 @@ impl Proxy {
             .or_else(|| env::var(lower.to_uppercase()).ok().and_then(non_empty))
     }
 }
+
+/// A proxy URL asking for TLS between the client and the proxy, which
+/// this crate does not speak, holding the URL's scheme, host and port.
+#[derive(Debug)]
+struct ProxyTlsUnsupported(String);
+
+impl fmt::Display for ProxyTlsUnsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "proxy url {} asks for TLS to the proxy, which is not supported: a \
+             proxy speaking plain HTTP is named `http://`",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ProxyTlsUnsupported {}
 
 /// The scheme, host and port of `url`, all an error or a log shows of
 /// a proxy URL: its userinfo, path and query may hold credentials.
@@ -504,6 +543,76 @@ mod tests {
     }
 
     #[test]
+    fn from_url_refuses_https_scheme() {
+        let err = Proxy::from_url("https://proxy:3128").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "proxy url https://proxy:3128 asks for TLS to the proxy, which is not \
+             supported: a proxy speaking plain HTTP is named `http://`"
+        );
+
+        let err = Proxy::from_url("https://alice:hunter2@proxy:3128").unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "proxy url https://proxy:3128 asks for TLS to the proxy, which is not \
+             supported: a proxy speaking plain HTTP is named `http://`"
+        );
+    }
+
+    #[test]
+    fn from_vars_fails_on_an_https_proxy_rather_than_going_direct() {
+        let var = |name: &str| match name {
+            "https_proxy" => Some(String::from("https://alice:hunter2@proxy.corp:3128")),
+            _ => None,
+        };
+        let err = Proxy::from_vars(var).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "invalid https_proxy: proxy url https://proxy.corp:3128 asks for TLS \
+             to the proxy, which is not supported: a proxy speaking plain HTTP is \
+             named `http://`"
+        );
+
+        let var = |name: &str| match name {
+            "all_proxy" => Some(String::from("https://proxy.corp")),
+            "https_proxy" => Some(String::from("http://proxy.corp:3128")),
+            _ => None,
+        };
+        let err = Proxy::from_vars(var).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("invalid all_proxy: proxy url https://proxy.corp "),
+            "got {err:#}"
+        );
+
+        let var = |name: &str| match name {
+            "all_proxy" => Some(String::from("htp://proxy.corp:3128")),
+            "https_proxy" => Some(String::from("https://al%FFice:hunter2@proxy.corp")),
+            _ => None,
+        };
+        let err = Proxy::from_vars(var).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("invalid https_proxy: proxy url https://proxy.corp "),
+            "got {err:#}"
+        );
+    }
+
+    #[test]
+    fn from_vars_skips_a_malformed_variable_for_the_next_one() {
+        let var = |name: &str| match name {
+            "all_proxy" => Some(String::from("htp://proxy.corp:3128")),
+            "https_proxy" => Some(String::from("http://proxy.corp:3128")),
+            _ => None,
+        };
+        let (proxy, source) = Proxy::from_vars(var).unwrap();
+
+        assert!(
+            matches!(proxy, Proxy::Http { port: 3128, .. }),
+            "got {proxy:?}"
+        );
+        assert_eq!(source, "https_proxy");
+    }
+
+    #[test]
     fn from_url_rejects_unknown_scheme() {
         assert!(Proxy::from_url("ftp://proxy.corp:21").is_err());
     }
@@ -553,7 +662,7 @@ mod tests {
             "all_proxy" => Some(String::from("htp://alice:hunter2@proxy.corp:3128")),
             _ => None,
         };
-        let (proxy, source) = Proxy::from_vars(var);
+        let (proxy, source) = Proxy::from_vars(var).unwrap();
 
         assert!(matches!(proxy, Proxy::None), "got {proxy:?}");
         assert_eq!(source, "direct");
