@@ -28,9 +28,8 @@
 //! removed or replaced it), every request on the file at that path fails
 //! instead of opening what is there now, so a lock taken on the held file
 //! never covers a write to a file nobody locked. The failure is
-//! [`FsError::Failed`] of kind [`io::ErrorKind::StaleNetworkFileHandle`]
-//! (`ESTALE`), which a coroutine tells apart. A rename by this host carries
-//! the held path along.
+//! [`FsError::Replaced`], which a coroutine tells apart. A rename by this
+//! host carries the held path along.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -62,7 +61,7 @@ use log::trace;
 /// refusal as [`FsError::PermissionDenied`], anything else as
 /// [`FsError::Failed`] keeping the [`io::Error`] whole. A request on the
 /// path a file was held at, once that path no longer leads to it, fails as
-/// [`FsError::Failed`] of kind [`io::ErrorKind::StaleNetworkFileHandle`].
+/// [`FsError::Replaced`].
 #[derive(Debug, Default)]
 pub struct FsHost {
     held: Vec<FsHeld>,
@@ -159,11 +158,10 @@ impl FsHost {
     /// stays. Another path that no longer leads to it answers what is there
     /// now, but `path` itself, as spelled here, never reaches another file:
     /// once the file was renamed, removed or replaced behind the host, every
-    /// such request on `path` fails as [`FsError::Failed`] of kind
-    /// [`io::ErrorKind::StaleNetworkFileHandle`], and so does holding it
-    /// again. A [`FsHost::path_rename`] of the held file carries `path`
-    /// along to its new name. [`FsHost::path_meta`] always reads the path
-    /// itself.
+    /// such request on `path` fails as [`FsError::Replaced`], and so does
+    /// holding it again. A [`FsHost::path_rename`] of the held file carries
+    /// `path` along to its new name. [`FsHost::path_meta`] always reads the
+    /// path itself.
     ///
     /// The host forgets the file, closing its descriptor, once a request
     /// removing it succeeded: [`FsHost::file_remove`] on a path leading to
@@ -619,8 +617,9 @@ impl FsHost {
     /// held at that very path, else the one `path` leads to, symbolic links
     /// followed.
     ///
-    /// A path a file was held at that no longer leads to it fails, so that
-    /// a request on it never reaches a file nobody holds.
+    /// A path a file was held at that no longer leads to it fails as
+    /// [`FsError::Replaced`], so that a request on it never reaches a file
+    /// nobody holds.
     fn held_position(&self, path: &str) -> Result<Option<usize>, FsError> {
         if self.held.is_empty() {
             return Ok(None);
@@ -636,7 +635,7 @@ impl FsHost {
 
         match self.held.iter().position(|held| named(held) && same(held)) {
             Some(i) => Ok(Some(i)),
-            None => Err(fs_held_stale(path)),
+            None => Err(FsError::Replaced),
         }
     }
 
@@ -754,13 +753,6 @@ fn fs_error(err: io::Error) -> FsError {
         io::ErrorKind::PermissionDenied => FsError::PermissionDenied,
         _ => FsError::failed(err),
     }
-}
-
-/// The failure of a request on the path `path` a file was held at, which no
-/// longer leads to it: `ESTALE`, a handle whose file is no longer there.
-fn fs_held_stale(path: &str) -> FsError {
-    let err = format!("{path} no longer leads to the file held open at it");
-    FsError::failed(io::Error::new(io::ErrorKind::StaleNetworkFileHandle, err))
 }
 
 #[cfg(all(test, unix))]

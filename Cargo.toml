@@ -23,6 +23,7 @@ fs = ["dep:io-free", "dep:same-file"]
 native-tls = ["std", "dep:native-tls"]
 net = ["std", "dep:io-free", "native-tls?/alpn"]
 process = ["std", "dep:io-free"]
+random = ["dep:getrandom", "dep:io-free"]
 rustls-aws = ["std", "dep:rustls", "dep:rustls-platform-verifier", "rustls/aws-lc-rs"]
 rustls-ring = ["std", "dep:rustls", "dep:rustls-platform-verifier", "rustls/ring"]
 time = ["dep:io-free"]
@@ -50,6 +51,7 @@ tempfile = "3"
 
 [dependencies]
 anyhow = { version = "1", default-features = false, features = ["std"] }
+getrandom = { version = "0.4", default-features = false, optional = true }
 io-free = { version = "0.1", default-features = false, optional = true }
 io-proxy = { version = "0.3", optional = true, default-features = false, features = ["socks5", "http", "std"] }
 log = { version = "0.4", default-features = false }

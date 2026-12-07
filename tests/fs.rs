@@ -68,13 +68,7 @@ fn remove_dir(path: &str, recursive: bool) -> FsDirRemoveParams {
 /// Whether `result` is the failure of a request on the path a file was held
 /// at, which no longer leads to it.
 fn stale<T>(result: &Result<T, FsError>) -> bool {
-    let Err(FsError::Failed(err)) = result else {
-        return false;
-    };
-
-    let err: &(dyn Error + 'static) = &**err;
-    let kind = err.downcast_ref::<io::Error>().map(io::Error::kind);
-    kind == Some(io::ErrorKind::StaleNetworkFileHandle)
+    matches!(result, Err(FsError::Replaced))
 }
 
 #[test]

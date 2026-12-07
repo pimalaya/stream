@@ -47,8 +47,9 @@
 //! here is the only TLS feature in its dependency tree.
 //! [`process`] (`process` feature) runs the programs io-free coroutines
 //! ask for, [`fs`] (`fs` feature) answers io-free's filesystem requests
-//! with std::fs, and [`time`] (`time` feature) its clock and sleeps,
-//! interruptible from another thread.
+//! with std::fs, [`time`] (`time` feature) its clock and sleeps,
+//! interruptible from another thread, and [`random`] (`random` feature)
+//! its random bytes, from the operating system's secure source.
 //!
 //! SASL is not here. The credential vocabulary and the mechanisms that
 //! compute payloads from it live in io-sasl, which is no_std and knows
@@ -81,6 +82,8 @@ pub mod net;
 pub mod process;
 #[cfg(feature = "std")]
 pub mod proxy;
+#[cfg(feature = "random")]
+pub mod random;
 #[cfg(feature = "std")]
 pub mod retry;
 #[cfg(feature = "std")]
